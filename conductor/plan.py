@@ -56,6 +56,7 @@ class PlanInput(BaseModel):
 
 class Task(TaskInput):
     status: TaskState = TaskState.PLANNED
+    attempts: int = 0
 
 
 class Plan(BaseModel):

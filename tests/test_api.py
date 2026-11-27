@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import shutil
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from conductor.engine import execute_plan
+from conductor.planner import create_plan, get_plan, save_plan
+from conductor.runs import create_run, update_status
 from conductor.server import app
-from conductor.stop import clear_stop
+from conductor.stop import clear_stop, request_stop
+from conductor.tasks import TaskState
+from conductor.trace import read_records
+from conductor.workers import MockWorker
+
+requires_git = pytest.mark.skipif(
+    shutil.which("git") is None,
+    reason="git not installed",
+)
 
 
 @pytest.fixture()
@@ -126,31 +139,84 @@ def test_plan_creation_validation_and_versioning(client: TestClient) -> None:
     )
 
 
-def test_execute_and_stop_resume_guards(client: TestClient) -> None:
+def test_execute_guards_and_report_404(client: TestClient) -> None:
     created = client.post(
         "/api/runs",
-        json={"title": "Exec test", "spec": "Run mock plan"},
+        json={"title": "Guards test", "spec": "Build task tracker"},
     )
     assert created.status_code == 201
     run_id = created.json()["id"]
 
-    plan_resp = client.post(f"/api/runs/{run_id}/plan")
-    assert plan_resp.status_code == 201
+    no_report = client.get(f"/api/runs/{run_id}/report")
+    assert no_report.status_code == 404
+    assert no_report.json()["detail"] == "No report yet"
 
-    exec_resp = client.post(f"/api/runs/{run_id}/execute")
-    assert exec_resp.status_code == 202
-    assert exec_resp.json() == {"started": True}
+    no_plan = client.post(f"/api/runs/{run_id}/execute")
+    assert no_plan.status_code == 409
+    assert no_plan.json()["detail"] == "Create a plan first"
 
-    stop_resp = client.post("/api/stop", json={"reason": "Test halt"})
-    assert stop_resp.status_code == 200
-    assert stop_resp.json()["stop_requested"] is True
+    assert client.post(f"/api/runs/{run_id}/plan").status_code == 201
 
-    exec_blocked = client.post(f"/api/runs/{run_id}/execute")
-    assert exec_blocked.status_code == 409
+    bad_scenario = client.post(
+        f"/api/runs/{run_id}/execute",
+        json={"scenario": "unknown"},
+    )
+    assert bad_scenario.status_code == 422
 
-    plan_blocked = client.post(f"/api/runs/{run_id}/plan")
-    assert plan_blocked.status_code == 409
+    request_stop("halt")
+    stop_blocked = client.post(f"/api/runs/{run_id}/execute")
+    assert stop_blocked.status_code == 409
+    clear_stop()
 
-    resume_resp = client.post("/api/resume")
-    assert resume_resp.status_code == 200
-    assert resume_resp.json() == {"stop_requested": False, "reason": None}
+    update_status(run_id, "failed")
+    failed_blocked = client.post(f"/api/runs/{run_id}/execute")
+    assert failed_blocked.status_code == 409
+
+    update_status(run_id, "completed")
+    completed_blocked = client.post(f"/api/runs/{run_id}/execute")
+    assert completed_blocked.status_code == 409
+
+
+@requires_git
+def test_get_report_after_engine_run(client: TestClient) -> None:
+    created = client.post(
+        "/api/runs",
+        json={"title": "Report test", "spec": "Run engine directly"},
+    )
+    assert created.status_code == 201
+    run_id = created.json()["id"]
+
+    create_plan(run_id, None)
+    asyncio.run(execute_plan(run_id, MockWorker("clean"), "clean"))
+
+    report_resp = client.get(f"/api/runs/{run_id}/report")
+    assert report_resp.status_code == 200
+    assert "Run report" in report_resp.json()["markdown"]
+
+
+def test_startup_recovery_resets_running_run_and_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
+    clear_stop()
+
+    run = create_run("Crash recovery", "Recover on restart")
+    run_id = run["id"]
+    plan = create_plan(run_id, None)
+    plan.tasks[0].status = TaskState.RUNNING
+    plan.tasks[0].attempts = 1
+    save_plan(run_id, plan)
+    update_status(run_id, "running")
+
+    with TestClient(app) as recovery_client:
+        resp = recovery_client.get(f"/api/runs/{run_id}")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "stopped"
+
+    recovered_plan = get_plan(run_id)
+    assert recovered_plan.tasks[0].status == TaskState.PLANNED
+    assert recovered_plan.tasks[0].attempts == 0
+    event_types = [r["type"] for r in read_records(run_id)]
+    assert "run_interrupted" in event_types
+    assert "task_state_changed" in event_types

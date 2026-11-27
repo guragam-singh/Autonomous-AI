@@ -15,7 +15,7 @@ class TaskState(str, Enum):
 ALLOWED_TRANSITIONS: dict[TaskState, set[TaskState]] = {
     TaskState.PLANNED: {TaskState.RUNNING},
     TaskState.RUNNING: {TaskState.REVIEW, TaskState.PLANNED, TaskState.FAILED},
-    TaskState.REVIEW: {TaskState.MERGED, TaskState.PLANNED, TaskState.FAILED},
+    TaskState.REVIEW: {TaskState.MERGED, TaskState.PLANNED, TaskState.FAILED, TaskState.RUNNING},
     TaskState.MERGED: set(),
     TaskState.FAILED: set(),
 }

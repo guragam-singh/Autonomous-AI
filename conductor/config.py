@@ -6,6 +6,13 @@ from pathlib import Path
 HOST: str = "127.0.0.1"
 DEFAULT_PORT: int = 8765
 
+MAX_ATTEMPTS: int = 3
+WORKER_TIMEOUT_SECONDS: int = 600
+TEST_TIMEOUT_SECONDS: int = 120
+GIT_TIMEOUT_SECONDS: int = 60
+OUTPUT_TAIL_CHARS: int = 1500
+FAILURE_CONTEXT_CHARS: int = 4000
+
 
 def get_data_dir() -> Path:
     """Return the configured data directory, creating it if needed."""

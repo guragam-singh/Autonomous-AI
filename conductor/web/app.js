@@ -21,6 +21,7 @@
   const detailSpec = document.getElementById("detail-spec");
   const createPlanBtn = document.getElementById("create-plan-btn");
   const executeBtn = document.getElementById("execute-btn");
+  const scenarioSelect = document.getElementById("scenario-select");
   const verifyBtn = document.getElementById("verify-btn");
   const verifyResult = document.getElementById("verify-result");
   const actionError = document.getElementById("action-error");
@@ -29,6 +30,9 @@
   const planEmpty = document.getElementById("plan-empty");
   const planTableWrap = document.getElementById("plan-table-wrap");
   const planTbody = document.getElementById("plan-tbody");
+
+  const showReportBtn = document.getElementById("show-report-btn");
+  const reportBody = document.getElementById("report-body");
 
   const sseIndicator = document.getElementById("sse-indicator");
   const eventStream = document.getElementById("event-stream");
@@ -39,6 +43,17 @@
   let eventSource = null;
   let seenSeqs = new Set();
 
+  const REFRESH_EVENT_PREFIXES = [
+    "plan_",
+    "task_",
+    "execution_",
+    "sandbox_",
+    "zone_",
+    "merge_",
+    "tests_",
+    "report_",
+  ];
+
   function showError(el, message) {
     if (!message) {
       el.textContent = "";
@@ -47,6 +62,11 @@
     }
     el.textContent = message;
     el.classList.remove("hidden");
+  }
+
+  function clearReportPanel() {
+    reportBody.textContent = "";
+    reportBody.classList.add("hidden");
   }
 
   function extractErrorMessage(payload, fallback) {
@@ -104,19 +124,25 @@
     if (!selectedRun) {
       createPlanBtn.disabled = true;
       executeBtn.disabled = true;
+      showReportBtn.disabled = true;
       return;
     }
     const canPlan =
       selectedRun.status === "created" ||
       selectedRun.status === "planned" ||
       selectedRun.status === "completed" ||
-      selectedRun.status === "stopped";
+      selectedRun.status === "stopped" ||
+      selectedRun.status === "failed";
     const canExecute =
       selectedRun.status === "planned" ||
       selectedRun.status === "stopped";
+    const canReport =
+      selectedRun.status === "completed" ||
+      selectedRun.status === "failed";
 
     createPlanBtn.disabled = stopActive || !canPlan;
     executeBtn.disabled = stopActive || !canExecute;
+    showReportBtn.disabled = !canReport;
   }
 
   function updateGlobalStatusUI(state) {
@@ -257,12 +283,16 @@
       pill.textContent = taskStatus;
       statusTd.appendChild(pill);
 
+      const attemptsTd = document.createElement("td");
+      attemptsTd.textContent = String(task.attempts ?? 0);
+
       tr.appendChild(idTd);
       tr.appendChild(titleTd);
       tr.appendChild(roleTd);
       tr.appendChild(depsTd);
       tr.appendChild(zoneTd);
       tr.appendChild(statusTd);
+      tr.appendChild(attemptsTd);
       planTbody.appendChild(tr);
     }
   }
@@ -370,19 +400,18 @@
         const record = JSON.parse(evt.data);
         appendEventRow(record);
         const eventType = String(record.type ?? "");
-        const isPlanOrExec =
-          eventType.startsWith("plan_") ||
-          eventType.startsWith("task_") ||
-          eventType.startsWith("execution_");
+        const shouldRefreshPlan = REFRESH_EVENT_PREFIXES.some((prefix) =>
+          eventType.startsWith(prefix)
+        );
 
         if (
-          isPlanOrExec ||
+          shouldRefreshPlan ||
           eventType === "stop_requested" ||
           eventType === "run_interrupted"
         ) {
           refreshRunDetail(runId);
           refreshRunsList();
-          if (isPlanOrExec) {
+          if (shouldRefreshPlan) {
             refreshPlan(runId);
           }
         }
@@ -414,6 +443,7 @@
     verifyResult.textContent = "";
     verifyResult.className = "verify-result";
     showError(actionError, "");
+    clearReportPanel();
 
     noSelection.classList.add("hidden");
     runDetail.classList.remove("hidden");
@@ -457,6 +487,7 @@
       return;
     }
     showError(actionError, "");
+    clearReportPanel();
     try {
       const resp = await fetch(
         `/api/runs/${encodeURIComponent(selectedRunId)}/plan`,
@@ -485,7 +516,11 @@
     try {
       const resp = await fetch(
         `/api/runs/${encodeURIComponent(selectedRunId)}/execute`,
-        { method: "POST" }
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scenario: scenarioSelect.value }),
+        }
       );
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
@@ -499,6 +534,27 @@
       ]);
     } catch (_err) {
       showError(actionError, "Network error while starting execution.");
+    }
+  });
+
+  showReportBtn.addEventListener("click", async () => {
+    if (!selectedRunId) {
+      return;
+    }
+    showError(actionError, "");
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/report`
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data) {
+        showError(actionError, extractErrorMessage(data, "Could not load report."));
+        return;
+      }
+      reportBody.textContent = data.markdown || "";
+      reportBody.classList.remove("hidden");
+    } catch (_err) {
+      showError(actionError, "Network error while loading report.");
     }
   });
 

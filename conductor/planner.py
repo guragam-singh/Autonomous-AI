@@ -15,6 +15,7 @@ from conductor.plan import (
     validate_plan,
 )
 from conductor.runs import get_run, update_status, write_json_atomic
+from conductor.sandbox import remove_sandbox, run_dir
 from conductor.tasks import TaskState
 from conductor.trace import utc_now_iso, validate_run_id
 
@@ -131,6 +132,8 @@ def create_plan(
     )
 
     save_plan(run_id, plan)
+    remove_sandbox(run_id)
+    (run_dir(run_id) / "report.md").unlink(missing_ok=True)
     update_status(run_id, "planned")
     record_event(
         run_id,

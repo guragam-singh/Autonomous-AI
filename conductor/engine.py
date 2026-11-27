@@ -1,0 +1,427 @@
+"""Sequential execution engine for Batch 3.
+
+The worker is pluggable via WorkerAdapter (MockWorker only in this batch).
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import conductor.config as config
+from conductor.checks import changed_files, check_zone, run_tests, symlinks
+from conductor.events import record_event
+from conductor.gitops import git
+from conductor.plan import Plan, Task
+from conductor.planner import get_plan, save_plan
+from conductor.report import write_report
+from conductor.runs import update_status
+from conductor.sandbox import (
+    ensure_sandbox,
+    ensure_task_worktree,
+    get_base_sha,
+    integration_worktree,
+    repo_dir,
+    restore_integration,
+    sandbox_json_path,
+    set_good_sha,
+    task_worktree,
+)
+from conductor.stop import get_stop_state, register_task, unregister_task
+from conductor.tasks import TaskState, transition
+from conductor.workers import Job, WorkerAdapter, WorkerResult
+
+
+def _task_sort_key(task: Task) -> tuple[int, str]:
+    return (int(task.id[1:]), task.id)
+
+
+def _record_transition(
+    run_id: str,
+    plan: Plan,
+    task: Task,
+    target: TaskState,
+    reason: str,
+) -> None:
+    old = transition(task, target, reason)
+    save_plan(run_id, plan)
+    record_event(
+        run_id,
+        "task_state_changed",
+        "system",
+        {
+            "task_id": task.id,
+            "from": old.value,
+            "to": target.value,
+            "reason": reason,
+            "simulated": False,
+        },
+    )
+
+
+async def _cancel_execution(
+    run_id: str,
+    plan: Plan | None,
+    active_task: Task | None,
+    reason: str,
+    actor: str,
+) -> None:
+    if (
+        plan is not None
+        and active_task is not None
+        and active_task.status in (TaskState.RUNNING, TaskState.REVIEW)
+    ):
+        wt = task_worktree(run_id, active_task.id)
+        if wt.exists():
+            st = await git(run_id, ["status", "--porcelain"], cwd=wt)
+            if st.returncode == 0 and st.stdout.strip():
+                await git(run_id, ["add", "-A"], cwd=wt)
+                await git(
+                    run_id,
+                    ["commit", "-m", f"{active_task.id} WIP (stopped)"],
+                    cwd=wt,
+                )
+
+        old = transition(active_task, TaskState.PLANNED, "interrupted")
+        active_task.attempts = max(0, active_task.attempts - 1)
+        save_plan(run_id, plan)
+        record_event(
+            run_id,
+            "task_state_changed",
+            "system",
+            {
+                "task_id": active_task.id,
+                "from": old.value,
+                "to": TaskState.PLANNED.value,
+                "reason": "interrupted",
+                "simulated": False,
+            },
+        )
+
+    if (repo_dir(run_id) / ".git").exists() and sandbox_json_path(run_id).is_file():
+        await restore_integration(run_id)
+
+    record_event(run_id, "execution_cancelled", actor, {"reason": reason})
+    update_status(run_id, "stopped")
+
+
+async def execute_plan(
+    run_id: str,
+    worker: WorkerAdapter,
+    scenario: str,
+) -> None:
+    """Execute a run's plan sequentially using isolated task worktrees."""
+    current_asyncio_task = asyncio.current_task()
+    if current_asyncio_task is not None:
+        register_task(run_id, current_asyncio_task)
+
+    plan: Plan | None = None
+    active_task: Task | None = None
+
+    try:
+        plan = get_plan(run_id)
+        update_status(run_id, "running")
+        record_event(
+            run_id,
+            "execution_started",
+            "system",
+            {
+                "tasks": len(plan.tasks),
+                "worker": worker.name,
+                "scenario": scenario,
+            },
+        )
+
+        await ensure_sandbox(run_id, plan)
+
+        while True:
+            if get_stop_state()["stop_requested"]:
+                await _cancel_execution(
+                    run_id, plan, active_task, "stop requested", "user"
+                )
+                return
+
+            planned_tasks = [
+                task for task in plan.tasks if task.status == TaskState.PLANNED
+            ]
+            if not planned_tasks:
+                merged_count = sum(
+                    1 for task in plan.tasks if task.status == TaskState.MERGED
+                )
+                record_event(
+                    run_id,
+                    "execution_finished",
+                    "system",
+                    {"merged": merged_count},
+                )
+                update_status(run_id, "completed")
+                await write_report(run_id)
+                return
+
+            merged_ids = {
+                task.id for task in plan.tasks if task.status == TaskState.MERGED
+            }
+            ready_tasks = sorted(
+                (
+                    task
+                    for task in planned_tasks
+                    if all(dep in merged_ids for dep in task.depends_on)
+                ),
+                key=_task_sort_key,
+            )
+            if not ready_tasks:
+                record_event(
+                    run_id,
+                    "execution_failed",
+                    "system",
+                    {"reason": "no ready tasks"},
+                )
+                update_status(run_id, "failed")
+                await write_report(run_id)
+                return
+
+            task = ready_tasks[0]
+            active_task = task
+            failure = ""
+            max_attempts = config.MAX_ATTEMPTS
+
+            for attempt_num in range(1, max_attempts + 1):
+                if get_stop_state()["stop_requested"]:
+                    await _cancel_execution(
+                        run_id, plan, active_task, "stop requested", "user"
+                    )
+                    return
+
+                if task.status == TaskState.PLANNED:
+                    task.attempts += 1
+                    _record_transition(
+                        run_id, plan, task, TaskState.RUNNING, "started"
+                    )
+                elif task.status == TaskState.REVIEW:
+                    task.attempts += 1
+                    _record_transition(
+                        run_id,
+                        plan,
+                        task,
+                        TaskState.RUNNING,
+                        f"fix attempt {attempt_num}",
+                    )
+                else:
+                    task.attempts += 1
+                    save_plan(run_id, plan)
+
+                record_event(
+                    run_id,
+                    "task_attempt_started",
+                    "system",
+                    {"task_id": task.id, "attempt": attempt_num},
+                )
+
+                wt = await ensure_task_worktree(run_id, task.id)
+                contract_path = wt / ".hub" / "contracts" / f"{task.id}.md"
+                job = Job(
+                    run_id=run_id,
+                    task_id=task.id,
+                    title=task.title,
+                    worktree=wt,
+                    contract_path=contract_path,
+                    attempt=attempt_num,
+                    failure=failure or None,
+                    timeout=float(config.WORKER_TIMEOUT_SECONDS),
+                )
+
+                try:
+                    w_result = await asyncio.wait_for(
+                        worker.run(job),
+                        timeout=float(config.WORKER_TIMEOUT_SECONDS),
+                    )
+                except asyncio.TimeoutError:
+                    w_result = WorkerResult("timeout", "worker timed out")
+
+                record_event(
+                    run_id,
+                    "worker_finished",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempt": attempt_num,
+                        "status": w_result.status,
+                        "message": w_result.message,
+                    },
+                )
+
+                if get_stop_state()["stop_requested"]:
+                    await _cancel_execution(
+                        run_id, plan, active_task, "stop requested", "user"
+                    )
+                    return
+
+                if w_result.status != "ok":
+                    failure = w_result.message
+                    continue
+
+                await git(run_id, ["add", "-A"], cwd=wt)
+                st_res = await git(run_id, ["status", "--porcelain"], cwd=wt)
+                if not st_res.stdout.strip():
+                    failure = "worker produced no changes"
+                    continue
+
+                commit_res = await git(
+                    run_id,
+                    ["commit", "-m", f"{task.id} attempt {attempt_num}"],
+                    cwd=wt,
+                )
+                if commit_res.returncode != 0:
+                    failure = f"git commit failed: {commit_res.output[:200]}"
+                    continue
+
+                base_sha = get_base_sha(run_id, task.id)
+                files = await changed_files(run_id, wt, base_sha)
+                sym_paths = await symlinks(run_id, wt)
+                violations = check_zone(files, task.zone) + [
+                    f"symlink: {path}" for path in sym_paths
+                ]
+                zone_ok = len(violations) == 0
+
+                record_event(
+                    run_id,
+                    "zone_check",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempt": attempt_num,
+                        "ok": zone_ok,
+                        "files_changed": len(files),
+                        "violations": [v[:200] for v in violations[:20]],
+                    },
+                )
+
+                if not zone_ok:
+                    await git(run_id, ["reset", "--hard", base_sha], cwd=wt)
+                    await git(run_id, ["clean", "-fd"], cwd=wt)
+                    failure = (
+                        "files outside your zone were changed: "
+                        + ", ".join(violations)
+                    )[: config.FAILURE_CONTEXT_CHARS]
+                    continue
+
+                _record_transition(
+                    run_id, plan, task, TaskState.REVIEW, "ready to merge"
+                )
+                if get_stop_state()["stop_requested"]:
+                    await _cancel_execution(
+                        run_id, plan, active_task, "stop requested", "user"
+                    )
+                    return
+
+                integ_wt = integration_worktree(run_id)
+                merge_res = await git(
+                    run_id,
+                    [
+                        "merge",
+                        "--no-ff",
+                        "--no-edit",
+                        "-m",
+                        f"Merge {task.id}",
+                        f"agent/{task.id}",
+                    ],
+                    cwd=integ_wt,
+                )
+                if merge_res.timed_out or merge_res.returncode != 0:
+                    abort_res = await git(
+                        run_id, ["merge", "--abort"], cwd=integ_wt
+                    )
+                    if abort_res.returncode != 0:
+                        await restore_integration(run_id)
+                    record_event(
+                        run_id,
+                        "merge_failed",
+                        "system",
+                        {
+                            "task_id": task.id,
+                            "attempt": attempt_num,
+                            "message": merge_res.output[:200],
+                        },
+                    )
+                    failure = "merge conflict or merge error"
+                    continue
+
+                test_res = await run_tests(run_id, integ_wt)
+                record_event(
+                    run_id,
+                    "tests_finished",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempt": attempt_num,
+                        "passed": test_res.passed,
+                        "exit_code": test_res.exit_code,
+                        "summary": test_res.summary,
+                        "output_tail": test_res.output_tail,
+                    },
+                )
+                if not test_res.passed:
+                    await restore_integration(run_id)
+                    record_event(
+                        run_id,
+                        "merge_rolled_back",
+                        "system",
+                        {"task_id": task.id, "attempt": attempt_num},
+                    )
+                    failure = test_res.output_tail[: config.FAILURE_CONTEXT_CHARS]
+                    continue
+
+                head_res = await git(run_id, ["rev-parse", "HEAD"], cwd=integ_wt)
+                new_sha = head_res.stdout.strip()
+                set_good_sha(run_id, new_sha)
+                _record_transition(
+                    run_id,
+                    plan,
+                    task,
+                    TaskState.MERGED,
+                    "merged and tests passed",
+                )
+                record_event(
+                    run_id,
+                    "task_merged",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempt": attempt_num,
+                        "commit": new_sha[:8],
+                    },
+                )
+                active_task = None
+                break
+            else:
+                _record_transition(
+                    run_id, plan, task, TaskState.FAILED, "attempts exhausted"
+                )
+                record_event(
+                    run_id,
+                    "task_failed",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempts": task.attempts,
+                        "reason": failure[:200],
+                    },
+                )
+                record_event(
+                    run_id,
+                    "execution_failed",
+                    "system",
+                    {
+                        "reason": f"task {task.id} failed after {max_attempts} attempts"
+                    },
+                )
+                update_status(run_id, "failed")
+                await write_report(run_id)
+                return
+
+    except asyncio.CancelledError:
+        await _cancel_execution(
+            run_id, plan, active_task, "task cancelled", "system"
+        )
+        raise
+    finally:
+        unregister_task(run_id)

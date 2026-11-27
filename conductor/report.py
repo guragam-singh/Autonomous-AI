@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from conductor.events import record_event
+from conductor.gitops import git
+from conductor.planner import get_plan
+from conductor.runs import get_run
+from conductor.sandbox import repo_dir, run_dir
+from conductor.trace import read_records, utc_now_iso, validate_run_id, verify_trace
+
+
+def report_path(run_id: str) -> Path:
+    validate_run_id(run_id)
+    return run_dir(run_id) / "report.md"
+
+
+def get_report(run_id: str) -> str:
+    """Return the generated Markdown report or raise LookupError if missing."""
+    path = report_path(run_id)
+    if not path.is_file():
+        raise LookupError("No report yet")
+    return path.read_text(encoding="utf-8")
+
+
+async def write_report(run_id: str) -> None:
+    """Generate runs/<run_id>/report.md and record a report_written event."""
+    run = get_run(run_id)
+    plan = get_plan(run_id)
+    records = read_records(run_id)
+
+    started_events = [r for r in records if r.get("type") == "execution_started"]
+    latest_start = started_events[-1] if started_events else {}
+    start_data = latest_start.get("data", {})
+    worker_name = start_data.get("worker", "mock")
+    scenario = start_data.get("scenario", "unknown")
+    started_ts = latest_start.get("ts", "")
+    finished_ts = utc_now_iso()
+    result_status = run.get("status", "failed")
+
+    log_lines: list[str] = []
+    tree_lines: list[str] = []
+    repo = repo_dir(run_id)
+    if (repo / ".git").exists():
+        log_res = await git(
+            run_id,
+            ["log", "--oneline", "-n", "20", "integration"],
+            cwd=repo,
+        )
+        if log_res.returncode == 0:
+            log_lines = [
+                line.strip()
+                for line in log_res.stdout.splitlines()
+                if line.strip()
+            ]
+
+        tree_res = await git(
+            run_id,
+            ["ls-tree", "-r", "--name-only", "integration"],
+            cwd=repo,
+        )
+        if tree_res.returncode == 0:
+            tree_lines = [
+                line.strip()
+                for line in tree_res.stdout.splitlines()
+                if line.strip()
+                and not line.strip().startswith(".hub/")
+                and line.strip() != ".hub"
+            ]
+
+    zone_failed = sum(
+        1
+        for r in records
+        if r.get("type") == "zone_check" and r.get("data", {}).get("ok") is False
+    )
+    rollbacks = sum(
+        1 for r in records if r.get("type") == "merge_rolled_back"
+    )
+    test_events = [r for r in records if r.get("type") == "tests_finished"]
+    tests_total = len(test_events)
+    tests_passed = sum(
+        1 for r in test_events if r.get("data", {}).get("passed") is True
+    )
+    tests_failed = sum(
+        1 for r in test_events if r.get("data", {}).get("passed") is False
+    )
+
+    verification = verify_trace(run_id)
+    valid_text = "yes" if verification["valid"] else "no"
+
+    lines: list[str] = [
+        f"# Run report: {run['title']}",
+        f"- Run: {run_id}",
+        f"- Plan version: {plan.version}",
+        f"- Worker: {worker_name} (scenario: {scenario})",
+        f"- Result: {result_status}",
+        f"- Started: {started_ts}   Finished: {finished_ts}",
+        "",
+        "## Tasks",
+        "| ID | Title | Role | Attempts | Status |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for task in plan.tasks:
+        lines.append(
+            f"| {task.id} | {task.title} | {task.role} | {task.attempts} | {task.status.value} |"
+        )
+
+    lines.extend(["", "## Integration branch"])
+    if log_lines:
+        lines.extend(f"- {entry}" for entry in log_lines)
+    else:
+        lines.append("- none")
+
+    lines.extend(["", "## Files on integration"])
+    if tree_lines:
+        lines.extend(f"- {entry}" for entry in tree_lines)
+    else:
+        lines.append("- none")
+
+    lines.extend(
+        [
+            "",
+            "## Events",
+            f"- zone checks failed: {zone_failed}",
+            f"- merges rolled back: {rollbacks}",
+            f"- test runs: {tests_total} (passed {tests_passed}, failed {tests_failed})",
+            "",
+            "## Audit trail",
+            f"Chain valid: {valid_text} ({verification['records']} records)",
+        ]
+    )
+
+    report_path(run_id).write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    record_event(
+        run_id,
+        "report_written",
+        "system",
+        {"result": result_status},
+    )

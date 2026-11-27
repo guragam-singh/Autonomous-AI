@@ -11,11 +11,11 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "pydantic>=2",
+    "pytest",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
     "httpx",
 ]
 

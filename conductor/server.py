@@ -2,20 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Body, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from conductor import __version__
+from conductor.engine import execute_plan
 from conductor.events import record_event, subscribe, unsubscribe
 from conductor.planner import PlanRejected, RunBusy, create_plan, get_plan, save_plan
+from conductor.report import get_report
 from conductor.runs import create_run, get_run, list_runs, update_status
-from conductor.simulate import execute_plan
+from conductor.sandbox import repo_dir, restore_integration, sandbox_json_path
 from conductor.stop import (
     cancel_all,
     clear_stop,
@@ -27,6 +30,7 @@ from conductor.stop import (
 )
 from conductor.tasks import TaskState, transition
 from conductor.trace import read_records, verify_trace
+from conductor.workers import MockWorker
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -57,6 +61,12 @@ class StopRequest(BaseModel):
     reason: str = Field(default="Stop button", max_length=200)
 
 
+class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario: Literal["clean", "test_failure", "scope_violation"] = "clean"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     for run in list_runs():
@@ -72,28 +82,37 @@ async def lifespan(_app: FastAPI):
             try:
                 plan = get_plan(run_id)
             except LookupError:
-                continue
-            changed = False
-            for task in plan.tasks:
-                if task.status in (TaskState.RUNNING, TaskState.REVIEW):
-                    old_state = transition(
-                        task, TaskState.PLANNED, "server restarted"
-                    )
-                    record_event(
-                        run_id,
-                        "task_state_changed",
-                        "system",
-                        {
-                            "task_id": task.id,
-                            "from": old_state.value,
-                            "to": TaskState.PLANNED.value,
-                            "reason": "server restarted",
-                            "simulated": True,
-                        },
-                    )
-                    changed = True
-            if changed:
-                save_plan(run_id, plan)
+                plan = None
+            if plan is not None:
+                changed = False
+                for task in plan.tasks:
+                    if task.status in (TaskState.RUNNING, TaskState.REVIEW):
+                        old_state = transition(
+                            task, TaskState.PLANNED, "server restarted"
+                        )
+                        task.attempts = max(0, task.attempts - 1)
+                        record_event(
+                            run_id,
+                            "task_state_changed",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "from": old_state.value,
+                                "to": TaskState.PLANNED.value,
+                                "reason": "server restarted",
+                                "simulated": False,
+                            },
+                        )
+                        changed = True
+                if changed:
+                    save_plan(run_id, plan)
+            if (repo_dir(run_id) / ".git").exists() and sandbox_json_path(
+                run_id
+            ).is_file():
+                try:
+                    await restore_integration(run_id)
+                except Exception:
+                    pass
     yield
     tasks = get_running_tasks()
     if tasks:
@@ -226,8 +245,17 @@ def api_get_plan(run_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/runs/{run_id}/execute", status_code=status.HTTP_202_ACCEPTED)
-async def api_execute_plan(run_id: str) -> dict[str, bool]:
+async def api_execute_plan(
+    run_id: str,
+    body: ExecuteRequest | None = Body(default=None),
+) -> dict[str, Any]:
     run = _get_run_or_404(run_id)
+
+    if shutil.which("git") is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Git is not installed or not on PATH",
+        )
 
     if get_stop_state()["stop_requested"]:
         raise HTTPException(
@@ -255,11 +283,33 @@ async def api_execute_plan(run_id: str) -> dict[str, bool]:
             detail="Plan already completed; create a new plan",
         )
 
-    task = asyncio.create_task(execute_plan(run_id))
+    if run.get("status") == "failed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Execution failed; create a new plan",
+        )
+
+    scenario = body.scenario if body is not None else "clean"
+    task = asyncio.create_task(
+        execute_plan(run_id, MockWorker(scenario), scenario)
+    )
     register_task(run_id, task)
     # Yield once so the task enters its try/except block before any immediate stop.
     await asyncio.sleep(0)
-    return {"started": True}
+    return {"started": True, "scenario": scenario}
+
+
+@app.get("/api/runs/{run_id}/report")
+def api_get_report(run_id: str) -> dict[str, str]:
+    _get_run_or_404(run_id)
+    try:
+        markdown = get_report(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No report yet",
+        ) from exc
+    return {"markdown": markdown}
 
 
 @app.get("/api/runs/{run_id}/events")

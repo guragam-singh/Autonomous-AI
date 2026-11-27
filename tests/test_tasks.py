@@ -44,6 +44,8 @@ def test_allowed_transitions_succeed() -> None:
 
     assert transition(t, TaskState.RUNNING, "retry") == TaskState.PLANNED
     assert transition(t, TaskState.REVIEW, "review") == TaskState.RUNNING
+    assert transition(t, TaskState.RUNNING, "fix attempt") == TaskState.REVIEW
+    assert transition(t, TaskState.REVIEW, "review again") == TaskState.RUNNING
     assert transition(t, TaskState.MERGED, "merge") == TaskState.REVIEW
     assert t.status == TaskState.MERGED
 

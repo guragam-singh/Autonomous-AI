@@ -79,9 +79,16 @@
           <div class="detail-actions">
             <button id="create-plan-btn" type="button" class="btn btn-primary">Create mock plan</button>
             <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
+            <label class="scenario-label" for="scenario-select">Scenario</label>
+            <select id="scenario-select" class="scenario-select">
+              <option value="clean">Clean run</option>
+              <option value="test_failure">Test failure (T1)</option>
+              <option value="scope_violation">Scope violation (T2)</option>
+            </select>
             <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
             <span id="verify-result" class="verify-result" aria-live="polite"></span>
           </div>
+          <p class="worker-note">Worker: mock (no AI)</p>
           <p id="action-error" class="form-error hidden" role="alert"></p>
         </section>
 
@@ -101,11 +108,20 @@
                   <th>Depends on</th>
                   <th>Zone</th>
                   <th>Status</th>
+                  <th>Attempts</th>
                 </tr>
               </thead>
               <tbody id="plan-tbody"></tbody>
             </table>
           </div>
+        </section>
+
+        <section class="card">
+          <div class="report-header">
+            <h3 class="section-title">Report</h3>
+            <button id="show-report-btn" type="button" class="btn btn-secondary">Show report</button>
+          </div>
+          <pre id="report-body" class="report-body hidden"></pre>
         </section>
 
         <section class="card stream-card">

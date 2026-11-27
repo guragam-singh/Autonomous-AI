@@ -13,7 +13,7 @@ from conductor.config import get_runs_dir
 from conductor.events import record_event
 from conductor.trace import utc_now_iso, validate_run_id
 
-VALID_STATUSES = {"created", "planned", "running", "completed", "stopped"}
+VALID_STATUSES = {"created", "planned", "running", "completed", "stopped", "failed"}
 
 
 def _run_dir(run_id: str) -> Path:

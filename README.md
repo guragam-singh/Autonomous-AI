@@ -21,3 +21,19 @@ pytest -q
 ```powershell
 pytest -q
 ```
+
+## Batch 3: git sandbox and integrator
+
+- **Requirements**: `git` must be installed and available on `PATH`.
+- **Mock worker (`MockWorker`)**: deterministic scripted worker (no AI/LLM calls) that writes demo Task Tracker files (`api/`, `web/`, `docs/`) under three selectable scenarios in the dashboard:
+  - `clean`: writes valid files for `T1`, `T2`, `T3`.
+  - `test_failure`: `T1` writes a buggy `api/tasks.py` on attempt 1 (causing test rollback) and fixes it on attempt 2.
+  - `scope_violation`: `T2` edits `api/tasks.py` outside its zone on attempt 1 (caught by the zone check and reset) and stays in `web/` on attempt 2.
+- **Sandbox layout**: each run gets its own isolated git repository in `data/runs/<id>/repo` and worktrees in `data/runs/<id>/worktrees/` (`integration` plus one worktree per task `T1`, `T2`, ...).
+- **Branches**: `main` holds only the initial sandbox commit (`.gitignore`, `pytest.ini`, `.hub/contracts/`) and is never modified afterward. Validated task commits are merged into the `integration` branch and verified with `pytest` before advancing the good commit pointer.
+- **Inspecting a run's integration branch**:
+
+```powershell
+git -C data/runs/<run_id>/repo log --oneline -n 20 integration
+git -C data/runs/<run_id>/repo ls-tree -r --name-only integration
+```
