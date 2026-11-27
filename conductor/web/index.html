@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Conductor</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1 class="brand-title">Conductor</h1>
+      <p class="brand-subtitle">Autonomous build orchestrator</p>
+    </div>
+    <div class="topbar-controls">
+      <div id="global-status-pill" class="status-pill status-ready" role="status" aria-live="polite">
+        READY
+      </div>
+      <button id="resume-btn" type="button" class="btn btn-resume hidden">Resume</button>
+      <button id="stop-btn" type="button" class="btn btn-stop">STOP</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="card">
+        <h2 class="section-title">New run</h2>
+        <form id="new-run-form" class="run-form" novalidate>
+          <label class="field-label" for="run-title">Title</label>
+          <input
+            id="run-title"
+            name="title"
+            type="text"
+            maxlength="100"
+            placeholder="Short run title"
+            required
+          >
+          <label class="field-label" for="run-spec">Spec</label>
+          <textarea
+            id="run-spec"
+            name="spec"
+            rows="5"
+            maxlength="20000"
+            placeholder="Describe what to build..."
+            required
+          ></textarea>
+          <button id="create-run-btn" type="submit" class="btn btn-primary">Create</button>
+          <p id="form-error" class="form-error hidden" role="alert"></p>
+        </form>
+      </section>
+
+      <section class="card runs-card">
+        <h2 class="section-title">Runs</h2>
+        <div id="runs-empty" class="muted-text">No runs yet.</div>
+        <ul id="runs-list" class="runs-list"></ul>
+      </section>
+    </aside>
+
+    <section class="main-panel">
+      <div id="no-selection" class="card empty-panel">
+        <p class="muted-text">Select a run from the left or create a new one.</p>
+      </div>
+
+      <div id="run-detail" class="detail-stack hidden">
+        <section class="card">
+          <div class="detail-header">
+            <div class="detail-title-group">
+              <h2 id="detail-title" class="detail-title"></h2>
+              <div id="detail-id" class="detail-id"></div>
+            </div>
+            <span id="detail-status" class="badge"></span>
+          </div>
+
+          <details class="spec-details">
+            <summary class="spec-summary">Spec</summary>
+            <pre id="detail-spec" class="spec-body"></pre>
+          </details>
+
+          <div class="detail-actions">
+            <button id="selftest-btn" type="button" class="btn btn-primary">Run self-test</button>
+            <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
+            <span id="verify-result" class="verify-result" aria-live="polite"></span>
+          </div>
+          <p id="action-error" class="form-error hidden" role="alert"></p>
+        </section>
+
+        <section class="card stream-card">
+          <div class="stream-header">
+            <h3 class="section-title">Live event stream</h3>
+            <span id="sse-indicator" class="sse-indicator sse-reconnecting">reconnecting</span>
+          </div>
+          <div id="event-stream" class="event-stream" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Request, status
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from conductor import __version__
+from conductor.events import record_event, subscribe, unsubscribe
+from conductor.runs import create_run, get_run, list_runs, update_status
+from conductor.selftest import selftest
+from conductor.stop import (
+    cancel_all,
+    clear_stop,
+    get_running_tasks,
+    get_stop_state,
+    register_task,
+    request_stop,
+    running_run_ids,
+)
+from conductor.trace import read_records, verify_trace
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+class CreateRunRequest(BaseModel):
+    title: str
+    spec: str
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not (1 <= len(cleaned) <= 100):
+            raise ValueError("title must be 1 to 100 characters after strip")
+        return value
+
+    @field_validator("spec")
+    @classmethod
+    def validate_spec(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("spec must not be empty")
+        if len(value) > 20000:
+            raise ValueError("spec must be at most 20000 characters")
+        return value
+
+
+class StopRequest(BaseModel):
+    reason: str = Field(default="Stop button", max_length=200)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    for run in list_runs():
+        if run.get("status") == "running":
+            run_id = run["id"]
+            update_status(run_id, "stopped")
+            record_event(
+                run_id,
+                "run_interrupted",
+                "system",
+                {"reason": "server restarted"},
+            )
+    yield
+    tasks = get_running_tasks()
+    if tasks:
+        cancel_all()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+app = FastAPI(title="Conductor", version=__version__, lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+def _get_run_or_404(run_id: str) -> dict[str, Any]:
+    try:
+        return get_run(run_id)
+    except (ValueError, LookupError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Run not found",
+        ) from exc
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "version": __version__}
+
+
+@app.get("/api/status")
+def api_status() -> dict[str, Any]:
+    return get_stop_state()
+
+
+@app.post("/api/runs", status_code=status.HTTP_201_CREATED)
+def api_create_run(payload: CreateRunRequest) -> dict[str, Any]:
+    try:
+        return create_run(payload.title, payload.spec)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get("/api/runs")
+def api_list_runs() -> list[dict[str, Any]]:
+    return [
+        {k: v for k, v in run.items() if k != "spec"}
+        for run in list_runs()
+    ]
+
+
+@app.get("/api/runs/{run_id}")
+def api_get_run(run_id: str) -> dict[str, Any]:
+    return _get_run_or_404(run_id)
+
+
+@app.post("/api/runs/{run_id}/selftest", status_code=status.HTTP_202_ACCEPTED)
+async def api_start_selftest(run_id: str) -> dict[str, bool]:
+    run = _get_run_or_404(run_id)
+
+    stop_state = get_stop_state()
+    if stop_state["stop_requested"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot start self-test while stop is active",
+        )
+
+    if run.get("status") == "running" or run_id in running_run_ids():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run is already running",
+        )
+
+    task = asyncio.create_task(selftest(run_id))
+    register_task(run_id, task)
+    # Yield once so the task enters its try/except block before any immediate stop.
+    await asyncio.sleep(0)
+    return {"started": True}
+
+
+@app.get("/api/runs/{run_id}/events")
+async def api_run_events(run_id: str, request: Request) -> StreamingResponse:
+    _get_run_or_404(run_id)
+
+    async def event_stream():
+        queue = subscribe(run_id)
+        try:
+            last_seq = 0
+            for record in read_records(run_id):
+                yield f"data: {json.dumps(record, ensure_ascii=False)}\n\n"
+                last_seq = max(last_seq, int(record.get("seq", 0)))
+
+            while not await request.is_disconnected():
+                try:
+                    record = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                seq = int(record.get("seq", 0))
+                if seq > last_seq:
+                    last_seq = seq
+                    yield f"data: {json.dumps(record, ensure_ascii=False)}\n\n"
+        finally:
+            unsubscribe(run_id, queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.get("/api/runs/{run_id}/trace/verify")
+def api_verify_trace(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    return verify_trace(run_id)
+
+
+@app.post("/api/stop")
+async def api_stop(
+    body: StopRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    reason = "Stop button"
+    if body is not None and body.reason.strip():
+        reason = body.reason.strip()
+
+    request_stop(reason)
+    active_ids = running_run_ids()
+    tasks = get_running_tasks()
+
+    for active_id in active_ids:
+        record_event(
+            active_id,
+            "stop_requested",
+            "user",
+            {"reason": reason},
+        )
+
+    cancelled_runs = cancel_all()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    return {
+        "stop_requested": True,
+        "cancelled_runs": cancelled_runs,
+    }
+
+
+@app.post("/api/resume")
+def api_resume() -> dict[str, Any]:
+    return clear_stop()
