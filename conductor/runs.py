@@ -13,7 +13,7 @@ from conductor.config import get_runs_dir
 from conductor.events import record_event
 from conductor.trace import utc_now_iso, validate_run_id
 
-VALID_STATUSES = {"created", "running", "completed", "stopped"}
+VALID_STATUSES = {"created", "planned", "running", "completed", "stopped"}
 
 
 def _run_dir(run_id: str) -> Path:
@@ -25,7 +25,7 @@ def _state_path(run_id: str) -> Path:
     return _run_dir(run_id) / "state.json"
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=path.parent,
@@ -78,7 +78,7 @@ def create_run(title: str, spec: str) -> dict[str, Any]:
         "updated_at": now,
     }
 
-    _write_json_atomic(_state_path(run_id), run)
+    write_json_atomic(_state_path(run_id), run)
     record_event(
         run_id,
         "run_created",
@@ -127,5 +127,5 @@ def update_status(run_id: str, status: str) -> dict[str, Any]:
     run = get_run(run_id)
     run["status"] = status
     run["updated_at"] = utc_now_iso()
-    _write_json_atomic(_state_path(run_id), run)
+    write_json_atomic(_state_path(run_id), run)
     return run

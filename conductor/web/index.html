@@ -77,11 +77,35 @@
           </details>
 
           <div class="detail-actions">
-            <button id="selftest-btn" type="button" class="btn btn-primary">Run self-test</button>
+            <button id="create-plan-btn" type="button" class="btn btn-primary">Create mock plan</button>
+            <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
             <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
             <span id="verify-result" class="verify-result" aria-live="polite"></span>
           </div>
           <p id="action-error" class="form-error hidden" role="alert"></p>
+        </section>
+
+        <section class="card">
+          <div class="plan-header">
+            <h3 class="section-title">Plan</h3>
+            <span id="plan-version" class="plan-version muted-text"></span>
+          </div>
+          <p id="plan-empty" class="muted-text">No plan yet</p>
+          <div id="plan-table-wrap" class="plan-table-wrap hidden">
+            <table class="plan-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Title</th>
+                  <th>Role</th>
+                  <th>Depends on</th>
+                  <th>Zone</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="plan-tbody"></tbody>
+            </table>
+          </div>
         </section>
 
         <section class="card stream-card">

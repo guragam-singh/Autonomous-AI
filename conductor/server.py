@@ -13,8 +13,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from conductor import __version__
 from conductor.events import record_event, subscribe, unsubscribe
+from conductor.planner import PlanRejected, RunBusy, create_plan, get_plan, save_plan
 from conductor.runs import create_run, get_run, list_runs, update_status
-from conductor.selftest import selftest
+from conductor.simulate import execute_plan
 from conductor.stop import (
     cancel_all,
     clear_stop,
@@ -24,6 +25,7 @@ from conductor.stop import (
     request_stop,
     running_run_ids,
 )
+from conductor.tasks import TaskState, transition
 from conductor.trace import read_records, verify_trace
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -67,6 +69,31 @@ async def lifespan(_app: FastAPI):
                 "system",
                 {"reason": "server restarted"},
             )
+            try:
+                plan = get_plan(run_id)
+            except LookupError:
+                continue
+            changed = False
+            for task in plan.tasks:
+                if task.status in (TaskState.RUNNING, TaskState.REVIEW):
+                    old_state = transition(
+                        task, TaskState.PLANNED, "server restarted"
+                    )
+                    record_event(
+                        run_id,
+                        "task_state_changed",
+                        "system",
+                        {
+                            "task_id": task.id,
+                            "from": old_state.value,
+                            "to": TaskState.PLANNED.value,
+                            "reason": "server restarted",
+                            "simulated": True,
+                        },
+                    )
+                    changed = True
+            if changed:
+                save_plan(run_id, plan)
     yield
     tasks = get_running_tasks()
     if tasks:
@@ -127,15 +154,17 @@ def api_get_run(run_id: str) -> dict[str, Any]:
     return _get_run_or_404(run_id)
 
 
-@app.post("/api/runs/{run_id}/selftest", status_code=status.HTTP_202_ACCEPTED)
-async def api_start_selftest(run_id: str) -> dict[str, bool]:
+@app.post("/api/runs/{run_id}/plan", status_code=status.HTTP_201_CREATED)
+def api_create_plan(
+    run_id: str,
+    body: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
     run = _get_run_or_404(run_id)
 
-    stop_state = get_stop_state()
-    if stop_state["stop_requested"]:
+    if get_stop_state()["stop_requested"]:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot start self-test while stop is active",
+            detail="Stop is active; resume first",
         )
 
     if run.get("status") == "running" or run_id in running_run_ids():
@@ -144,7 +173,89 @@ async def api_start_selftest(run_id: str) -> dict[str, bool]:
             detail="Run is already running",
         )
 
-    task = asyncio.create_task(selftest(run_id))
+    raw_plan: dict[str, Any] | None = None
+    if body is not None:
+        extra_keys = sorted(set(body.keys()) - {"plan"})
+        if extra_keys:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "message": "Plan rejected",
+                    "errors": [f"Unexpected field: {key}" for key in extra_keys],
+                },
+            )
+        plan_val = body.get("plan")
+        if plan_val is not None:
+            if not isinstance(plan_val, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={
+                        "message": "Plan rejected",
+                        "errors": ["plan must be an object"],
+                    },
+                )
+            raw_plan = plan_val
+
+    try:
+        plan = create_plan(run_id, raw_plan)
+    except PlanRejected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"message": "Plan rejected", "errors": exc.errors},
+        ) from exc
+    except RunBusy as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return plan.model_dump(mode="json")
+
+
+@app.get("/api/runs/{run_id}/plan")
+def api_get_plan(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        plan = get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No plan yet",
+        ) from exc
+    return plan.model_dump(mode="json")
+
+
+@app.post("/api/runs/{run_id}/execute", status_code=status.HTTP_202_ACCEPTED)
+async def api_execute_plan(run_id: str) -> dict[str, bool]:
+    run = _get_run_or_404(run_id)
+
+    if get_stop_state()["stop_requested"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stop is active; resume first",
+        )
+
+    if run.get("status") == "running" or run_id in running_run_ids():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run is already running",
+        )
+
+    try:
+        get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Create a plan first",
+        ) from exc
+
+    if run.get("status") == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Plan already completed; create a new plan",
+        )
+
+    task = asyncio.create_task(execute_plan(run_id))
     register_task(run_id, task)
     # Yield once so the task enters its try/except block before any immediate stop.
     await asyncio.sleep(0)

@@ -35,6 +35,30 @@
   --status-created-border: #444c56;
   --status-created-text: #adbac7;
 
+  --status-planned-bg: #252236;
+  --status-planned-border: #6e56cf;
+  --status-planned-text: #b8a8ff;
+
+  --task-planned-bg: #22272e;
+  --task-planned-border: #444c56;
+  --task-planned-text: #adbac7;
+
+  --task-running-bg: #132842;
+  --task-running-border: #2f81f7;
+  --task-running-text: #79c0ff;
+
+  --task-review-bg: #332611;
+  --task-review-border: #d29922;
+  --task-review-text: #f2cc60;
+
+  --task-merged-bg: #122d1f;
+  --task-merged-border: #238636;
+  --task-merged-text: #56d364;
+
+  --task-failed-bg: #3b1518;
+  --task-failed-border: #da3633;
+  --task-failed-text: #ff7b72;
+
   --stop-bg: #da3633;
   --stop-bg-hover: #f85149;
   --stop-border: #ff7b72;
@@ -346,6 +370,12 @@ body {
   color: var(--status-created-text);
 }
 
+.badge-planned {
+  background-color: var(--status-planned-bg);
+  border-color: var(--status-planned-border);
+  color: var(--status-planned-text);
+}
+
 .badge-running {
   background-color: var(--status-running-bg);
   border-color: var(--status-running-border);
@@ -439,6 +469,93 @@ body {
 
 .verify-fail {
   color: var(--status-stopped-text);
+}
+
+.plan-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.plan-header .section-title {
+  margin: 0;
+}
+
+.plan-version {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.plan-table-wrap {
+  overflow-x: auto;
+}
+
+.plan-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.plan-table th,
+.plan-table td {
+  text-align: left;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.plan-table th {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.task-id-cell,
+.task-zone-cell {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.task-pill {
+  display: inline-block;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--border-width) solid var(--border-subtle);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.task-pill-planned {
+  background-color: var(--task-planned-bg);
+  border-color: var(--task-planned-border);
+  color: var(--task-planned-text);
+}
+
+.task-pill-running {
+  background-color: var(--task-running-bg);
+  border-color: var(--task-running-border);
+  color: var(--task-running-text);
+}
+
+.task-pill-review {
+  background-color: var(--task-review-bg);
+  border-color: var(--task-review-border);
+  color: var(--task-review-text);
+}
+
+.task-pill-merged {
+  background-color: var(--task-merged-bg);
+  border-color: var(--task-merged-border);
+  color: var(--task-merged-text);
+}
+
+.task-pill-failed {
+  background-color: var(--task-failed-bg);
+  border-color: var(--task-failed-border);
+  color: var(--task-failed-text);
 }
 
 .stream-header {

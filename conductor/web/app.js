@@ -19,10 +19,16 @@
   const detailId = document.getElementById("detail-id");
   const detailStatus = document.getElementById("detail-status");
   const detailSpec = document.getElementById("detail-spec");
-  const selftestBtn = document.getElementById("selftest-btn");
+  const createPlanBtn = document.getElementById("create-plan-btn");
+  const executeBtn = document.getElementById("execute-btn");
   const verifyBtn = document.getElementById("verify-btn");
   const verifyResult = document.getElementById("verify-result");
   const actionError = document.getElementById("action-error");
+
+  const planVersion = document.getElementById("plan-version");
+  const planEmpty = document.getElementById("plan-empty");
+  const planTableWrap = document.getElementById("plan-table-wrap");
+  const planTbody = document.getElementById("plan-tbody");
 
   const sseIndicator = document.getElementById("sse-indicator");
   const eventStream = document.getElementById("event-stream");
@@ -49,6 +55,15 @@
     }
     if (typeof payload.detail === "string") {
       return payload.detail;
+    }
+    if (payload.detail && typeof payload.detail === "object" && !Array.isArray(payload.detail)) {
+      const errs = Array.isArray(payload.detail.errors) ? payload.detail.errors : [];
+      if (errs.length > 0) {
+        return errs.join("; ");
+      }
+      if (typeof payload.detail.message === "string") {
+        return payload.detail.message;
+      }
     }
     if (Array.isArray(payload.detail) && payload.detail.length > 0) {
       return payload.detail
@@ -85,16 +100,23 @@
     el.className = `badge badge-${status}`;
   }
 
-  function updateSelftestButtonState() {
+  function updateActionButtonsState() {
     if (!selectedRun) {
-      selftestBtn.disabled = true;
+      createPlanBtn.disabled = true;
+      executeBtn.disabled = true;
       return;
     }
-    const allowedStatus =
+    const canPlan =
       selectedRun.status === "created" ||
+      selectedRun.status === "planned" ||
       selectedRun.status === "completed" ||
       selectedRun.status === "stopped";
-    selftestBtn.disabled = stopActive || !allowedStatus;
+    const canExecute =
+      selectedRun.status === "planned" ||
+      selectedRun.status === "stopped";
+
+    createPlanBtn.disabled = stopActive || !canPlan;
+    executeBtn.disabled = stopActive || !canExecute;
   }
 
   function updateGlobalStatusUI(state) {
@@ -109,7 +131,7 @@
       statusPill.className = "status-pill status-ready";
       resumeBtn.classList.add("hidden");
     }
-    updateSelftestButtonState();
+    updateActionButtonsState();
   }
 
   async function refreshGlobalStatus() {
@@ -184,9 +206,85 @@
         if (match && selectedRun && match.status !== selectedRun.status) {
           selectedRun.status = match.status;
           applyStatusBadge(detailStatus, selectedRun.status);
-          updateSelftestButtonState();
+          updateActionButtonsState();
         }
       }
+    } catch (_err) {
+      // Ignore transient polling failures
+    }
+  }
+
+  function renderPlan(plan) {
+    planTbody.replaceChildren();
+    if (!plan) {
+      planVersion.textContent = "";
+      planTableWrap.classList.add("hidden");
+      planEmpty.classList.remove("hidden");
+      return;
+    }
+
+    planVersion.textContent = `Version ${plan.version}`;
+    planEmpty.classList.add("hidden");
+    planTableWrap.classList.remove("hidden");
+
+    for (const task of plan.tasks || []) {
+      const tr = document.createElement("tr");
+
+      const idTd = document.createElement("td");
+      idTd.className = "task-id-cell";
+      idTd.textContent = task.id;
+
+      const titleTd = document.createElement("td");
+      titleTd.textContent = task.title;
+
+      const roleTd = document.createElement("td");
+      roleTd.textContent = task.role;
+
+      const depsTd = document.createElement("td");
+      depsTd.textContent =
+        Array.isArray(task.depends_on) && task.depends_on.length > 0
+          ? task.depends_on.join(", ")
+          : "-";
+
+      const zoneTd = document.createElement("td");
+      zoneTd.className = "task-zone-cell";
+      zoneTd.textContent = Array.isArray(task.zone) ? task.zone.join(", ") : "";
+
+      const statusTd = document.createElement("td");
+      const pill = document.createElement("span");
+      const taskStatus = String(task.status || "planned");
+      pill.className = `task-pill task-pill-${taskStatus}`;
+      pill.textContent = taskStatus;
+      statusTd.appendChild(pill);
+
+      tr.appendChild(idTd);
+      tr.appendChild(titleTd);
+      tr.appendChild(roleTd);
+      tr.appendChild(depsTd);
+      tr.appendChild(zoneTd);
+      tr.appendChild(statusTd);
+      planTbody.appendChild(tr);
+    }
+  }
+
+  async function refreshPlan(runId) {
+    try {
+      const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/plan`);
+      if (selectedRunId !== runId) {
+        return;
+      }
+      if (resp.status === 404) {
+        renderPlan(null);
+        return;
+      }
+      if (!resp.ok) {
+        return;
+      }
+      const plan = await resp.json();
+      if (selectedRunId !== runId) {
+        return;
+      }
+      renderPlan(plan);
     } catch (_err) {
       // Ignore transient polling failures
     }
@@ -271,15 +369,22 @@
       try {
         const record = JSON.parse(evt.data);
         appendEventRow(record);
+        const eventType = String(record.type ?? "");
+        const isPlanOrExec =
+          eventType.startsWith("plan_") ||
+          eventType.startsWith("task_") ||
+          eventType.startsWith("execution_");
+
         if (
-          record.type === "selftest_started" ||
-          record.type === "selftest_finished" ||
-          record.type === "selftest_cancelled" ||
-          record.type === "stop_requested" ||
-          record.type === "run_interrupted"
+          isPlanOrExec ||
+          eventType === "stop_requested" ||
+          eventType === "run_interrupted"
         ) {
           refreshRunDetail(runId);
           refreshRunsList();
+          if (isPlanOrExec) {
+            refreshPlan(runId);
+          }
         }
       } catch (_err) {
         // Ignore malformed event line
@@ -301,7 +406,7 @@
     detailId.textContent = run.id;
     detailSpec.textContent = run.spec;
     applyStatusBadge(detailStatus, run.status);
-    updateSelftestButtonState();
+    updateActionButtonsState();
   }
 
   async function selectRun(runId) {
@@ -313,8 +418,11 @@
     noSelection.classList.add("hidden");
     runDetail.classList.remove("hidden");
 
-    await refreshRunDetail(runId);
-    await refreshRunsList();
+    await Promise.all([
+      refreshRunDetail(runId),
+      refreshPlan(runId),
+      refreshRunsList(),
+    ]);
     connectEventStream(runId);
   }
 
@@ -344,25 +452,53 @@
     }
   });
 
-  selftestBtn.addEventListener("click", async () => {
+  createPlanBtn.addEventListener("click", async () => {
     if (!selectedRunId) {
       return;
     }
     showError(actionError, "");
     try {
       const resp = await fetch(
-        `/api/runs/${encodeURIComponent(selectedRunId)}/selftest`,
+        `/api/runs/${encodeURIComponent(selectedRunId)}/plan`,
         { method: "POST" }
       );
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
-        showError(actionError, extractErrorMessage(data, "Could not start self-test."));
+        showError(actionError, extractErrorMessage(data, "Could not create plan."));
         return;
       }
-      await refreshRunDetail(selectedRunId);
-      await refreshRunsList();
+      await Promise.all([
+        refreshRunDetail(selectedRunId),
+        refreshPlan(selectedRunId),
+        refreshRunsList(),
+      ]);
     } catch (_err) {
-      showError(actionError, "Network error while starting self-test.");
+      showError(actionError, "Network error while creating plan.");
+    }
+  });
+
+  executeBtn.addEventListener("click", async () => {
+    if (!selectedRunId) {
+      return;
+    }
+    showError(actionError, "");
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/execute`,
+        { method: "POST" }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(actionError, extractErrorMessage(data, "Could not start execution."));
+        return;
+      }
+      await Promise.all([
+        refreshRunDetail(selectedRunId),
+        refreshPlan(selectedRunId),
+        refreshRunsList(),
+      ]);
+    } catch (_err) {
+      showError(actionError, "Network error while starting execution.");
     }
   });
 
@@ -404,7 +540,10 @@
       await refreshGlobalStatus();
       await refreshRunsList();
       if (selectedRunId) {
-        await refreshRunDetail(selectedRunId);
+        await Promise.all([
+          refreshRunDetail(selectedRunId),
+          refreshPlan(selectedRunId),
+        ]);
       }
     } catch (_err) {
       // Status poll will reflect state if server is unreachable
@@ -420,7 +559,10 @@
       }
       await refreshRunsList();
       if (selectedRunId) {
-        await refreshRunDetail(selectedRunId);
+        await Promise.all([
+          refreshRunDetail(selectedRunId),
+          refreshPlan(selectedRunId),
+        ]);
       }
     } catch (_err) {
       // Status poll will reflect state

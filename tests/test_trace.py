@@ -15,7 +15,7 @@ RUN_ID = "run_20261128-120000_abcd"
 @pytest.fixture(autouse=True)
 def _temp_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CONDUCTOR_SELFTEST_DELAY", "0.05")
+    monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
 
 
 def test_valid_chain_after_five_appends() -> None:

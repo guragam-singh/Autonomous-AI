@@ -15,9 +15,9 @@ def get_data_dir() -> Path:
     return data_dir
 
 
-def get_selftest_delay() -> float:
-    """Return the per-step delay in seconds for the temporary self-test."""
-    raw = os.environ.get("CONDUCTOR_SELFTEST_DELAY", "").strip()
+def get_sim_delay() -> float:
+    """Return the per-step delay in seconds for simulated execution."""
+    raw = os.environ.get("CONDUCTOR_SIM_DELAY", "").strip()
     if not raw:
         return 1.0
     return float(raw)

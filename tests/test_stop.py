@@ -11,7 +11,7 @@ from conductor.stop import clear_stop, get_stop_state, request_stop
 @pytest.fixture(autouse=True)
 def _temp_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CONDUCTOR_SELFTEST_DELAY", "0.05")
+    monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
     clear_stop()
     yield
     clear_stop()
