@@ -1,10 +1,13 @@
-"""Sequential execution engine with policy enforcement (Batch 4)."""
+"""Sequential execution engine with AI review, question loop, and failover."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 
 import conductor.config as config
+import conductor.llm as llm
+import conductor.planner_ai as planner_ai
 import conductor.policy as policy
 from conductor.checks import (
     changed_files,
@@ -114,10 +117,12 @@ async def execute_plan(
     run_id: str,
     worker: WorkerAdapter,
     scenario: str,
+    review: bool = False,
+    fallbacks: Iterable[WorkerAdapter] = (),
 ) -> None:
     """Execute a run's plan sequentially using isolated task worktrees."""
     plan = get_plan(run_id)
-    run = get_run(run_id)
+    get_run(run_id)
 
     if not policy.is_approved(run_id, "plan", plan.version):
         record_event(
@@ -132,6 +137,7 @@ async def execute_plan(
     if current_asyncio_task is not None:
         register_task(run_id, current_asyncio_task)
 
+    fallbacks_queue = list(fallbacks)
     budget = policy.Budget(
         config.get_max_run_attempts(),
         config.get_max_run_seconds(),
@@ -148,6 +154,8 @@ async def execute_plan(
                 "tasks": len(plan.tasks),
                 "worker": worker.name,
                 "scenario": scenario,
+                "fallbacks": [fb.name for fb in fallbacks_queue],
+                "review": review,
             },
         )
 
@@ -209,7 +217,7 @@ async def execute_plan(
             failure = ""
             max_attempts = config.MAX_ATTEMPTS
 
-            for attempt_num in range(1, max_attempts + 1):
+            while task.attempts < max_attempts:
                 if get_stop_state()["stop_requested"]:
                     await _cancel_execution(
                         run_id,
@@ -239,13 +247,13 @@ async def execute_plan(
                     )
                     return
 
+                task.attempts += 1
+                attempt_num = task.attempts
                 if task.status == TaskState.PLANNED:
-                    task.attempts += 1
                     _record_transition(
                         run_id, plan, task, TaskState.RUNNING, "started"
                     )
                 elif task.status == TaskState.REVIEW:
-                    task.attempts += 1
                     _record_transition(
                         run_id,
                         plan,
@@ -254,7 +262,6 @@ async def execute_plan(
                         f"fix attempt {attempt_num}",
                     )
                 else:
-                    task.attempts += 1
                     save_plan(run_id, plan)
 
                 budget.record_attempt()
@@ -280,7 +287,8 @@ async def execute_plan(
                     attempt=attempt_num,
                     failure=failure or None,
                     timeout=worker_timeout,
-                    spec=str(run.get("spec", ""))[: config.PROMPT_SPEC_CHARS],
+                    spec=planner_ai.get_project_context(run_id),
+                    zone=list(task.zone),
                 )
 
                 try:
@@ -323,6 +331,23 @@ async def execute_plan(
                             "hint": w_result.message[:200],
                         },
                     )
+                    if fallbacks_queue:
+                        next_worker = fallbacks_queue.pop(0)
+                        record_event(
+                            run_id,
+                            "worker_failover",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "from": worker.name,
+                                "to": next_worker.name,
+                            },
+                        )
+                        worker = next_worker
+                        task.attempts = max(0, task.attempts - 1)
+                        save_plan(run_id, plan)
+                        continue
+
                     await _cancel_execution(
                         run_id,
                         plan,
@@ -347,6 +372,63 @@ async def execute_plan(
                 if w_result.status != "ok":
                     failure = w_result.message
                     continue
+
+                question_file = wt / ".hub" / "runtime" / f"{task.id}-question.md"
+                if question_file.is_file():
+                    question_text = question_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[:1000]
+                    question_file.unlink(missing_ok=True)
+                    if task.questions >= config.MAX_QUESTIONS_PER_TASK:
+                        record_event(
+                            run_id,
+                            "question_ignored",
+                            "system",
+                            {"task_id": task.id, "attempt": attempt_num},
+                        )
+                    else:
+                        task.questions += 1
+                        save_plan(run_id, plan)
+                        record_event(
+                            run_id,
+                            "question_asked",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "attempt": attempt_num,
+                                "chars": len(question_text),
+                            },
+                        )
+                        try:
+                            answer_text, answered_by = (
+                                await planner_ai.answer_question(
+                                    run_id, task, question_text
+                                )
+                            )
+                        except Exception:
+                            answer_text = (
+                                "No planner is available. Make the most reasonable "
+                                "assumption, state it in a code comment, and continue."
+                            )
+                            answered_by = "fallback"
+
+                        record_event(
+                            run_id,
+                            "question_answered",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "answered_by": answered_by,
+                                "chars": len(answer_text),
+                            },
+                        )
+                        failure = (
+                            f"Your question was: {question_text[:500]}\n"
+                            f"Answer from the project lead: {answer_text}"
+                        )
+                        task.attempts = max(0, task.attempts - 1)
+                        save_plan(run_id, plan)
+                        continue
 
                 branch = await current_branch(run_id, wt)
                 expected_branch = f"agent/{task.id}"
@@ -387,7 +469,7 @@ async def execute_plan(
                         continue
 
                 now_head_res = await git(run_id, ["rev-parse", "HEAD"], cwd=wt)
-                if now_head_res.stdout.strip() == start_sha:
+                if now_head_res.stdout.strip() == base_sha:
                     failure = "worker produced no changes"
                     continue
 
@@ -460,6 +542,64 @@ async def execute_plan(
                         mid_attempt=True,
                     )
                     return
+
+                if review:
+                    diff_res = await git(
+                        run_id,
+                        ["diff", "--no-color", base_sha, "HEAD"],
+                        cwd=wt,
+                    )
+                    try:
+                        rev = await planner_ai.review_diff(
+                            run_id, task, diff_res.stdout
+                        )
+                    except llm.AllKeysFailed as exc:
+                        skip_reason = (
+                            "no usable key"
+                            if not exc.attempts
+                            else "all keys failed"
+                        )
+                        record_event(
+                            run_id,
+                            "review_skipped",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "attempt": attempt_num,
+                                "reason": skip_reason,
+                            },
+                        )
+                    except (ValueError, llm.LLMError):
+                        record_event(
+                            run_id,
+                            "review_skipped",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "attempt": attempt_num,
+                                "reason": "invalid answer",
+                            },
+                        )
+                    else:
+                        record_event(
+                            run_id,
+                            "review_finished",
+                            "system",
+                            {
+                                "task_id": task.id,
+                                "attempt": attempt_num,
+                                "verdict": rev["verdict"],
+                                "blockers": len(rev["blockers"]),
+                                "minors": len(rev["minors"]),
+                                "model": rev["model"],
+                            },
+                        )
+                        if rev["verdict"] == "changes":
+                            failure = (
+                                "Review found blocking problems: "
+                                + "; ".join(rev["blockers"])
+                            )[: config.FAILURE_CONTEXT_CHARS]
+                            continue
 
                 integ_wt = integration_worktree(run_id)
                 merge_res = await git(

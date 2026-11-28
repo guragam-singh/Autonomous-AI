@@ -54,6 +54,31 @@
         <div id="runs-empty" class="muted-text">No runs yet.</div>
         <ul id="runs-list" class="runs-list"></ul>
       </section>
+
+      <section class="card">
+        <details class="keys-details">
+          <summary class="section-title keys-summary">API keys</summary>
+          <form id="add-key-form" class="run-form" novalidate>
+            <label class="field-label" for="key-provider">Provider</label>
+            <select id="key-provider" class="scenario-select">
+              <option value="gemini">gemini</option>
+              <option value="groq">groq</option>
+              <option value="openrouter">openrouter</option>
+              <option value="cerebras">cerebras</option>
+            </select>
+            <label class="field-label" for="key-label">Label</label>
+            <input id="key-label" type="text" maxlength="40" placeholder="Optional label">
+            <label class="field-label" for="key-model">Model</label>
+            <input id="key-model" type="text" maxlength="100" placeholder="gemini-2.5-flash">
+            <label class="field-label" for="key-value">Key</label>
+            <input id="key-value" type="password" maxlength="400" placeholder="Paste API key" required>
+            <button id="add-key-btn" type="submit" class="btn btn-primary">Add</button>
+            <p id="key-form-error" class="form-error hidden" role="alert"></p>
+          </form>
+          <div id="keys-empty" class="muted-text keys-empty">No API keys configured.</div>
+          <ul id="keys-list" class="keys-list"></ul>
+        </details>
+      </section>
     </aside>
 
     <section class="main-panel">
@@ -90,10 +115,16 @@
               <option value="test_failure">Test failure (T1)</option>
               <option value="scope_violation">Scope violation (T2)</option>
               <option value="secret_leak">Secret leak (T1)</option>
+              <option value="ask_question">Ask a question (T1)</option>
+              <option value="rate_limit">Rate limit (T1)</option>
             </select>
             <label class="checkbox-label" for="auto-approve-checkbox">
               <input id="auto-approve-checkbox" type="checkbox">
               <span>Auto-approve (unattended)</span>
+            </label>
+            <label class="checkbox-label" for="ai-review-checkbox">
+              <input id="ai-review-checkbox" type="checkbox">
+              <span>AI review (uses API keys)</span>
             </label>
             <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
             <button id="release-btn" type="button" class="btn btn-secondary">Release to main</button>
@@ -101,8 +132,44 @@
             <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
             <span id="verify-result" class="verify-result" aria-live="polite"></span>
           </div>
+          <div class="fallback-row">
+            <span class="scenario-label">Fallback workers:</span>
+            <div id="fallback-group" class="fallback-group"></div>
+          </div>
           <p id="worker-note" class="worker-note">Worker: mock (no AI)</p>
           <p id="action-error" class="form-error hidden" role="alert"></p>
+        </section>
+
+        <section class="card">
+          <h3 class="section-title">Plan with AI</h3>
+          <div id="chat-log" class="chat-log"></div>
+          <div class="checklist-row" id="checklist-chips"></div>
+          <div class="chat-input-row">
+            <textarea
+              id="chat-input"
+              class="chat-textarea"
+              rows="3"
+              maxlength="4000"
+              placeholder="Describe your idea or answer the planner's questions (Ctrl+Enter to send)..."
+            ></textarea>
+            <div class="chat-buttons">
+              <button id="chat-send-btn" type="button" class="btn btn-primary">Send</button>
+              <button id="generate-plan-btn" type="button" class="btn btn-secondary">Generate plan</button>
+              <span id="planner-thinking" class="muted-text hidden">Thinking...</span>
+            </div>
+          </div>
+          <div class="extend-row">
+            <label class="field-label" for="extend-input">Add feature</label>
+            <textarea
+              id="extend-input"
+              class="chat-textarea"
+              rows="2"
+              maxlength="4000"
+              placeholder="Describe a change request or extra feature..."
+            ></textarea>
+            <button id="extend-plan-btn" type="button" class="btn btn-secondary">Add tasks for this feature</button>
+          </div>
+          <p id="planner-error" class="form-error hidden" role="alert"></p>
         </section>
 
         <section class="card">

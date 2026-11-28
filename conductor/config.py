@@ -13,6 +13,11 @@ OUTPUT_TAIL_CHARS: int = 1500
 FAILURE_CONTEXT_CHARS: int = 4000
 PROMPT_SPEC_CHARS: int = 4000
 LOG_CAP_BYTES: int = 200000
+LLM_TIMEOUT_SECONDS: int = 60
+CHAT_HISTORY_MESSAGES: int = 6
+MAX_QUESTIONS_PER_TASK: int = 2
+REVIEW_DIFF_CHARS: int = 12000
+MAX_PLAN_REPAIRS: int = 2
 
 
 def get_data_dir() -> Path:
@@ -65,3 +70,8 @@ def get_runs_dir() -> Path:
 def get_stop_file() -> Path:
     """Return the path to the global STOP file."""
     return get_data_dir() / "STOP"
+
+
+def get_keys_path() -> Path:
+    """Return the path to the API keys file inside the data directory."""
+    return get_data_dir() / "keys.json"

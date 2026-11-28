@@ -129,3 +129,14 @@ def test_plan_injection_flags_and_approval_clear() -> None:
     )
     assert scan_ev["data"]["flagged"] is True
     assert "spec:ignore_previous" in scan_ev["data"]["flags"]
+
+
+def test_validate_plan_frozen_skips_zone_overlap_for_frozen_ids() -> None:
+    plan = PlanInput(
+        tasks=[
+            _task("T1", zone=["api/"]),
+            _task("T2", depends_on=["T1"], zone=["api/"]),
+        ]
+    )
+    assert any("overlap" in err.lower() for err in validate_plan(plan))
+    assert validate_plan(plan, frozen=frozenset({"T1"})) == []

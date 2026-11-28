@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 from pathlib import Path
 
@@ -9,7 +10,9 @@ from fastapi.testclient import TestClient
 
 from conductor.adapters import clear_agent_cache
 from conductor.engine import execute_plan
+from conductor.keys import reset_state
 from conductor.planner import create_plan, get_plan, save_plan
+from conductor.planner_ai import CHECKLIST_KEYS
 from conductor.policy import grant_approval
 from conductor.runs import create_run, update_status
 from conductor.server import app
@@ -17,6 +20,7 @@ from conductor.stop import clear_stop, request_stop
 from conductor.tasks import TaskState
 from conductor.trace import read_records
 from conductor.workers import MockWorker
+from tests.fake_llm import FakeLLM, configure_fake_providers
 
 requires_git = pytest.mark.skipif(
     shutil.which("git") is None,
@@ -28,12 +32,17 @@ requires_git = pytest.mark.skipif(
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
+    for var in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "CEREBRAS_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
     clear_stop()
     clear_agent_cache()
+    reset_state()
     with TestClient(app) as test_client:
         yield test_client
     clear_stop()
     clear_agent_cache()
+    reset_state()
 
 
 def test_health(client: TestClient) -> None:
@@ -48,6 +57,50 @@ def test_get_agents(client: TestClient) -> None:
     data = resp.json()
     assert isinstance(data, list)
     assert {item["name"] for item in data} == {"codex", "cursor", "antigravity"}
+
+
+def test_keys_endpoints(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_val = "good-test-key-9876"
+    bad_val = client.post(
+        "/api/keys",
+        json={"provider": "unknown", "key": secret_val},
+    )
+    assert bad_val.status_code == 422
+
+    added = client.post(
+        "/api/keys",
+        json={"provider": "gemini", "key": secret_val, "label": "My key"},
+    )
+    assert added.status_code == 201
+    assert secret_val not in added.text
+    key_id = added.json()["id"]
+    assert added.json()["key_hint"] == "...9876"
+
+    listed = client.get("/api/keys")
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1
+    assert secret_val not in listed.text
+
+    with FakeLLM() as fake:
+        configure_fake_providers(monkeypatch, fake.url)
+        tested = client.post(f"/api/keys/{key_id}/test")
+        assert tested.status_code == 200
+        assert tested.json()["ok"] is True
+
+    bad_id = client.post("/api/keys/not-a-key-id/test")
+    assert bad_id.status_code == 404
+
+    deleted = client.delete(f"/api/keys/{key_id}")
+    assert deleted.status_code == 204
+    assert client.delete(f"/api/keys/{key_id}").status_code == 404
+
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key-12345678")
+    env_items = client.get("/api/keys").json()
+    env_id = env_items[0]["id"]
+    env_del = client.delete(f"/api/keys/{env_id}")
+    assert env_del.status_code == 409
 
 
 def test_create_list_get_and_validation(client: TestClient) -> None:
@@ -152,6 +205,104 @@ def test_plan_creation_validation_and_versioning(client: TestClient) -> None:
     )
 
 
+def test_planner_api_endpoints_and_guards(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = client.post(
+        "/api/runs",
+        json={"title": "AI planner API", "spec": "Build note app"},
+    )
+    assert created.status_code == 201
+    run_id = created.json()["id"]
+
+    # Chat with no key -> 409
+    chat_no_key = client.post(
+        f"/api/runs/{run_id}/chat",
+        json={"message": "Hello"},
+    )
+    assert chat_no_key.status_code == 409
+    assert "No usable API key" in chat_no_key.json()["detail"]
+
+    # Extend before plan -> 409
+    extend_no_plan = client.post(
+        f"/api/runs/{run_id}/plan/extend",
+        json={"request": "Add search"},
+    )
+    assert extend_no_plan.status_code == 409
+
+    with FakeLLM() as fake:
+        configure_fake_providers(monkeypatch, fake.url)
+        client.post(
+            "/api/keys",
+            json={"provider": "gemini", "key": "good-planner-01"},
+        )
+        partial = {k: False for k in CHECKLIST_KEYS}
+        fake.set_responder(
+            lambda _m, _msgs: json.dumps(
+                {"reply": "Who are the users?", "brief": "Note app", "checklist": partial}
+            )
+        )
+        chat_ok = client.post(
+            f"/api/runs/{run_id}/chat",
+            json={"message": "Python backend"},
+        )
+        assert chat_ok.status_code == 200
+        assert chat_ok.json()["ready"] is False
+
+        gen_not_ready = client.post(
+            f"/api/runs/{run_id}/plan/generate",
+            json={"force": False},
+        )
+        assert gen_not_ready.status_code == 409
+        assert "unknown" in gen_not_ready.json()["detail"]
+
+        fake.set_responder(
+            lambda _m, _msgs: json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "T1",
+                            "title": "API",
+                            "role": "backend",
+                            "depends_on": [],
+                            "zone": ["api/"],
+                            "definition_of_done": ["Works"],
+                        },
+                        {
+                            "id": "T2",
+                            "title": "Docs",
+                            "role": "docs",
+                            "depends_on": ["T1"],
+                            "zone": ["docs/"],
+                            "definition_of_done": ["Docs exist"],
+                        },
+                    ]
+                }
+            )
+        )
+        gen_force = client.post(
+            f"/api/runs/{run_id}/plan/generate",
+            json={"force": True},
+        )
+        assert gen_force.status_code == 201
+        assert gen_force.json()["version"] == 1
+
+    request_stop("halt")
+    assert (
+        client.post(f"/api/runs/{run_id}/chat", json={"message": "x"}).status_code
+        == 409
+    )
+    assert (
+        client.post(f"/api/runs/{run_id}/plan/generate", json={"force": True}).status_code
+        == 409
+    )
+    assert (
+        client.post(f"/api/runs/{run_id}/plan/extend", json={"request": "x"}).status_code
+        == 409
+    )
+    clear_stop()
+
+
 def test_execute_guards_approvals_and_report_404(client: TestClient) -> None:
     created = client.post(
         "/api/runs",
@@ -187,12 +338,38 @@ def test_execute_guards_approvals_and_report_404(client: TestClient) -> None:
     )
     assert bad_worker.status_code == 422
 
+    bad_fb = client.post(
+        f"/api/runs/{run_id}/execute",
+        json={"worker": "mock", "fallback_workers": ["nonexistent"]},
+    )
+    assert bad_fb.status_code == 422
+
+    same_fb = client.post(
+        f"/api/runs/{run_id}/execute",
+        json={"worker": "mock", "fallback_workers": ["mock"]},
+    )
+    assert same_fb.status_code == 422
+
     cli_with_scenario = client.post(
         f"/api/runs/{run_id}/execute",
         json={"worker": "codex", "scenario": "test_failure"},
     )
     assert cli_with_scenario.status_code == 422
     assert cli_with_scenario.json()["detail"] == "scenario only applies to the mock worker"
+
+    review_no_key = client.post(
+        f"/api/runs/{run_id}/execute",
+        json={"review": True},
+    )
+    assert review_no_key.status_code == 409
+
+    for valid_scenario in ("ask_question", "rate_limit"):
+        resp = client.post(
+            f"/api/runs/{run_id}/execute",
+            json={"scenario": valid_scenario},
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "Plan not approved"
 
     unapproved = client.post(f"/api/runs/{run_id}/execute")
     assert unapproved.status_code == 409

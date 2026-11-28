@@ -58,7 +58,7 @@ async def run_agent_test(name: str, timeout: float = 180.0) -> dict[str, Any]:
     contract_path = root / ".hub" / "contracts" / "T0.md"
     contract_path.parent.mkdir(parents=True, exist_ok=True)
     contract_path.write_bytes(
-        b"Create a file named hello.txt in the repository root containing exactly the text: hi. Change nothing else.\n"
+        b"Create a file named hello.txt in the repository root. The file must contain only the two letters hi, with no punctuation and no quotation marks. Change nothing else.\n"
     )
 
     job = Job(

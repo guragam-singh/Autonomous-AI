@@ -1,6 +1,23 @@
 "use strict";
 
 (() => {
+  const PROVIDER_DEFAULT_MODELS = {
+    gemini: "gemini-2.5-flash",
+    groq: "openai/gpt-oss-120b",
+    openrouter: "openai/gpt-oss-120b:free",
+    cerebras: "gpt-oss-120b",
+  };
+
+  const CHECKLIST_KEYS = [
+    "purpose",
+    "users",
+    "core_features",
+    "tech_stack",
+    "data",
+    "demo_scope",
+    "constraints",
+  ];
+
   const statusPill = document.getElementById("global-status-pill");
   const resumeBtn = document.getElementById("resume-btn");
   const stopBtn = document.getElementById("stop-btn");
@@ -12,6 +29,15 @@
 
   const runsList = document.getElementById("runs-list");
   const runsEmpty = document.getElementById("runs-empty");
+
+  const addKeyForm = document.getElementById("add-key-form");
+  const keyProviderSelect = document.getElementById("key-provider");
+  const keyLabelInput = document.getElementById("key-label");
+  const keyModelInput = document.getElementById("key-model");
+  const keyValueInput = document.getElementById("key-value");
+  const keyFormError = document.getElementById("key-form-error");
+  const keysEmpty = document.getElementById("keys-empty");
+  const keysList = document.getElementById("keys-list");
 
   const noSelection = document.getElementById("no-selection");
   const runDetail = document.getElementById("run-detail");
@@ -25,6 +51,8 @@
   const workerSelect = document.getElementById("worker-select");
   const scenarioSelect = document.getElementById("scenario-select");
   const autoApproveCheckbox = document.getElementById("auto-approve-checkbox");
+  const aiReviewCheckbox = document.getElementById("ai-review-checkbox");
+  const fallbackGroup = document.getElementById("fallback-group");
   const executeBtn = document.getElementById("execute-btn");
   const releaseBtn = document.getElementById("release-btn");
   const releaseStatusEl = document.getElementById("release-status");
@@ -32,6 +60,16 @@
   const verifyResult = document.getElementById("verify-result");
   const workerNote = document.getElementById("worker-note");
   const actionError = document.getElementById("action-error");
+
+  const chatLog = document.getElementById("chat-log");
+  const checklistChips = document.getElementById("checklist-chips");
+  const chatInput = document.getElementById("chat-input");
+  const chatSendBtn = document.getElementById("chat-send-btn");
+  const generatePlanBtn = document.getElementById("generate-plan-btn");
+  const plannerThinking = document.getElementById("planner-thinking");
+  const extendInput = document.getElementById("extend-input");
+  const extendPlanBtn = document.getElementById("extend-plan-btn");
+  const plannerError = document.getElementById("planner-error");
 
   const planVersion = document.getElementById("plan-version");
   const planFlagsEl = document.getElementById("plan-flags");
@@ -50,6 +88,9 @@
   let selectedRunId = null;
   let selectedRun = null;
   let currentPlan = null;
+  let chatReady = false;
+  let plannerBusy = false;
+  let detectedAgents = [];
   let approvedPlanVersion = null;
   let releasedCommit = null;
   let eventSource = null;
@@ -70,6 +111,10 @@
     "worker_",
     "release_",
     "injection_",
+    "chat_",
+    "llm_",
+    "review_",
+    "question_",
   ];
 
   function showError(el, message) {
@@ -116,7 +161,11 @@
     if (payload.detail && typeof payload.detail === "object" && !Array.isArray(payload.detail)) {
       const errs = Array.isArray(payload.detail.errors) ? payload.detail.errors : [];
       if (errs.length > 0) {
-        return errs.join("; ");
+        return `${payload.detail.message || "Error"}: ${errs.join("; ")}`;
+      }
+      const unk = Array.isArray(payload.detail.unknown) ? payload.detail.unknown : [];
+      if (unk.length > 0) {
+        return `${payload.detail.message || "Planner is not ready"}: ${unk.join(", ")}`;
       }
       if (typeof payload.detail.message === "string") {
         return payload.detail.message;
@@ -157,6 +206,48 @@
     el.className = `badge badge-${status}`;
   }
 
+  function renderFallbackCheckboxes() {
+    const prevChecked = new Set(
+      Array.from(fallbackGroup.querySelectorAll("input[type='checkbox']:checked")).map(
+        (el) => el.value
+      )
+    );
+    fallbackGroup.replaceChildren();
+
+    const selectedWorker = workerSelect.value || "mock";
+    const candidates = [];
+    for (const agent of detectedAgents) {
+      if (agent.found && agent.name !== selectedWorker) {
+        candidates.push({ value: agent.name, label: agent.name });
+      }
+    }
+    if (selectedWorker !== "mock") {
+      candidates.push({ value: "mock", label: "Mock (clean)" });
+    }
+
+    if (candidates.length === 0) {
+      const noneSpan = document.createElement("span");
+      noneSpan.className = "muted-text";
+      noneSpan.textContent = "none";
+      fallbackGroup.appendChild(noneSpan);
+      return;
+    }
+
+    for (const item of candidates) {
+      const lbl = document.createElement("label");
+      lbl.className = "checkbox-label";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = item.value;
+      cb.checked = prevChecked.has(item.value);
+      const span = document.createElement("span");
+      span.textContent = item.label;
+      lbl.appendChild(cb);
+      lbl.appendChild(span);
+      fallbackGroup.appendChild(lbl);
+    }
+  }
+
   function updateWorkerControls() {
     const isMock = workerSelect.value === "mock";
     scenarioSelect.disabled = !isMock;
@@ -167,6 +258,41 @@
       const label = selectedOption ? selectedOption.textContent : workerSelect.value;
       workerNote.textContent = `Worker: ${label}`;
     }
+    renderFallbackCheckboxes();
+  }
+
+  function updatePlannerControls() {
+    generatePlanBtn.textContent = chatReady
+      ? "Generate plan"
+      : "Generate plan anyway";
+
+    if (plannerBusy) {
+      plannerThinking.classList.remove("hidden");
+    } else {
+      plannerThinking.classList.add("hidden");
+    }
+
+    const runStoppedOrBusy =
+      !selectedRun ||
+      stopActive ||
+      selectedRun.status === "running" ||
+      plannerBusy;
+
+    chatInput.disabled = runStoppedOrBusy;
+    chatSendBtn.disabled = runStoppedOrBusy;
+    generatePlanBtn.disabled = runStoppedOrBusy;
+
+    const canExtend =
+      Boolean(selectedRun) &&
+      Boolean(currentPlan) &&
+      !stopActive &&
+      !plannerBusy &&
+      (selectedRun.status === "planned" ||
+        selectedRun.status === "stopped" ||
+        selectedRun.status === "completed");
+
+    extendInput.disabled = !canExtend;
+    extendPlanBtn.disabled = !canExtend;
   }
 
   function updateActionButtonsState() {
@@ -178,6 +304,7 @@
       showReportBtn.disabled = true;
       approvalStatusEl.textContent = "";
       releaseStatusEl.textContent = "";
+      updatePlannerControls();
       return;
     }
 
@@ -227,6 +354,7 @@
     executeBtn.disabled = stopActive || !canExecute;
     releaseBtn.disabled = !canRelease;
     showReportBtn.disabled = !canReport;
+    updatePlannerControls();
   }
 
   function updateGlobalStatusUI(state) {
@@ -265,6 +393,7 @@
         return;
       }
       const agents = await resp.json();
+      detectedAgents = Array.isArray(agents) ? agents : [];
       workerSelect.replaceChildren();
 
       const mockOpt = document.createElement("option");
@@ -272,7 +401,7 @@
       mockOpt.textContent = "Mock (no AI)";
       workerSelect.appendChild(mockOpt);
 
-      for (const agent of agents) {
+      for (const agent of detectedAgents) {
         const opt = document.createElement("option");
         opt.value = agent.name;
         if (agent.found) {
@@ -289,6 +418,177 @@
       );
       workerSelect.value = matching ? prevValue : "mock";
       updateWorkerControls();
+    } catch (_err) {
+      // Ignore transient failures
+    }
+  }
+
+  function formatKeyStatePill(view) {
+    if (view.state === "cooldown") {
+      return `cooldown ${formatMMSS(view.seconds_left || 0)}`;
+    }
+    return view.state || "ok";
+  }
+
+  function renderKeysList(items) {
+    keysList.replaceChildren();
+    if (!items || items.length === 0) {
+      keysEmpty.classList.remove("hidden");
+      return;
+    }
+    keysEmpty.classList.add("hidden");
+
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.className = "key-item";
+
+      const top = document.createElement("div");
+      top.className = "key-top";
+
+      const labelSpan = document.createElement("span");
+      labelSpan.className = "run-item-title";
+      labelSpan.textContent = item.label || item.provider;
+
+      const statePill = document.createElement("span");
+      const effClass =
+        item.state === "ok"
+          ? "task-pill-merged"
+          : item.state === "cooldown"
+          ? "task-pill-review"
+          : "task-pill-failed";
+      statePill.className = `task-pill ${effClass}`;
+      statePill.textContent = formatKeyStatePill(item);
+
+      top.appendChild(labelSpan);
+      top.appendChild(statePill);
+
+      const meta = document.createElement("div");
+      meta.className = "key-meta";
+      const totalTokens = (item.prompt_tokens || 0) + (item.completion_tokens || 0);
+      meta.textContent = `${item.provider} | ${item.model} | ${item.key_hint} | calls: ${item.calls || 0} | tokens: ${totalTokens}`;
+
+      const actions = document.createElement("div");
+      actions.className = "key-actions";
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "btn btn-secondary btn-xs";
+      testBtn.textContent = "Test";
+      testBtn.addEventListener("click", async () => {
+        showError(keyFormError, "");
+        testBtn.disabled = true;
+        try {
+          const resp = await fetch(`/api/keys/${encodeURIComponent(item.id)}/test`, {
+            method: "POST",
+          });
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || (data && !data.ok)) {
+            showError(
+              keyFormError,
+              (data && data.message) || extractErrorMessage(data, "Key test failed.")
+            );
+          }
+        } catch (_err) {
+          showError(keyFormError, "Network error testing key.");
+        } finally {
+          testBtn.disabled = false;
+          await refreshKeysList();
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-secondary btn-xs";
+      delBtn.textContent = "Delete";
+      delBtn.disabled = item.source === "env";
+      delBtn.addEventListener("click", async () => {
+        showError(keyFormError, "");
+        try {
+          const resp = await fetch(`/api/keys/${encodeURIComponent(item.id)}`, {
+            method: "DELETE",
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => null);
+            showError(keyFormError, extractErrorMessage(data, "Could not delete key."));
+          }
+          await refreshKeysList();
+        } catch (_err) {
+          showError(keyFormError, "Network error deleting key.");
+        }
+      });
+
+      actions.appendChild(testBtn);
+      actions.appendChild(delBtn);
+
+      li.appendChild(top);
+      li.appendChild(meta);
+      li.appendChild(actions);
+      keysList.appendChild(li);
+    }
+  }
+
+  async function refreshKeysList() {
+    try {
+      const resp = await fetch("/api/keys");
+      if (!resp.ok) {
+        return;
+      }
+      const items = await resp.json();
+      renderKeysList(items);
+    } catch (_err) {
+      // Ignore transient polling failures
+    }
+  }
+
+  function renderChatState(chat) {
+    chatReady = Boolean(chat && chat.ready);
+
+    chatLog.replaceChildren();
+    const messages = (chat && Array.isArray(chat.messages)) ? chat.messages : [];
+    for (const msg of messages) {
+      const box = document.createElement("div");
+      box.className =
+        msg.role === "user"
+          ? "chat-msg chat-msg-user"
+          : "chat-msg chat-msg-assistant";
+
+      const roleDiv = document.createElement("div");
+      roleDiv.className = "chat-role";
+      roleDiv.textContent = msg.role === "user" ? "User" : "Planner";
+
+      const bodyDiv = document.createElement("div");
+      bodyDiv.textContent = String(msg.content || "");
+
+      box.appendChild(roleDiv);
+      box.appendChild(bodyDiv);
+      chatLog.appendChild(box);
+    }
+    chatLog.scrollTop = chatLog.scrollHeight;
+
+    checklistChips.replaceChildren();
+    const cl = (chat && chat.checklist) ? chat.checklist : {};
+    for (const key of CHECKLIST_KEYS) {
+      const chip = document.createElement("span");
+      const done = cl[key] === true;
+      chip.className = done ? "chip chip-done" : "chip chip-pending";
+      chip.textContent = key;
+      checklistChips.appendChild(chip);
+    }
+
+    updatePlannerControls();
+  }
+
+  async function refreshChat(runId) {
+    try {
+      const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/chat`);
+      if (selectedRunId !== runId || !resp.ok) {
+        return;
+      }
+      const data = await resp.json();
+      if (selectedRunId !== runId) {
+        return;
+      }
+      renderChatState(data);
     } catch (_err) {
       // Ignore transient failures
     }
@@ -567,6 +867,9 @@
           if (shouldRefreshPlan) {
             refreshPlan(runId);
           }
+          if (eventType === "llm_call") {
+            refreshKeysList();
+          }
         }
       } catch (_err) {
         // Ignore malformed event line
@@ -596,10 +899,12 @@
     approvedPlanVersion = null;
     releasedCommit = null;
     currentPlan = null;
+    chatReady = false;
     renderBudget(null);
     verifyResult.textContent = "";
     verifyResult.className = "verify-result";
     showError(actionError, "");
+    showError(plannerError, "");
     clearReportPanel();
 
     noSelection.classList.add("hidden");
@@ -608,11 +913,46 @@
     await Promise.all([
       refreshRunDetail(runId),
       refreshPlan(runId),
+      refreshChat(runId),
       refreshRunsList(),
       refreshAgentsDropdown(),
     ]);
     connectEventStream(runId);
   }
+
+  keyProviderSelect.addEventListener("change", () => {
+    keyModelInput.placeholder =
+      PROVIDER_DEFAULT_MODELS[keyProviderSelect.value] || "";
+  });
+
+  addKeyForm.addEventListener("submit", async (evt) => {
+    evt.preventDefault();
+    showError(keyFormError, "");
+
+    try {
+      const resp = await fetch("/api/keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: keyProviderSelect.value,
+          label: keyLabelInput.value,
+          model: keyModelInput.value,
+          key: keyValueInput.value,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(keyFormError, extractErrorMessage(data, "Could not add key."));
+        return;
+      }
+      keyValueInput.value = "";
+      keyLabelInput.value = "";
+      keyModelInput.value = "";
+      await refreshKeysList();
+    } catch (_err) {
+      showError(keyFormError, "Network error adding key.");
+    }
+  });
 
   workerSelect.addEventListener("change", () => {
     updateWorkerControls();
@@ -641,6 +981,146 @@
       await selectRun(data.id);
     } catch (_err) {
       showError(formError, "Network error while creating run.");
+    }
+  });
+
+  async function sendChatMessage() {
+    if (!selectedRunId || plannerBusy) {
+      return;
+    }
+    const message = chatInput.value;
+    if (!message.trim()) {
+      return;
+    }
+    showError(plannerError, "");
+    plannerBusy = true;
+    updatePlannerControls();
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/chat`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message }),
+        }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(plannerError, extractErrorMessage(data, "Chat failed."));
+        return;
+      }
+      chatInput.value = "";
+      await refreshChat(selectedRunId);
+    } catch (_err) {
+      showError(plannerError, "Network error during planner chat.");
+    } finally {
+      plannerBusy = false;
+      updatePlannerControls();
+      await refreshKeysList();
+    }
+  }
+
+  chatSendBtn.addEventListener("click", sendChatMessage);
+  chatInput.addEventListener("keydown", (evt) => {
+    if (evt.key === "Enter" && (evt.ctrlKey || evt.metaKey)) {
+      evt.preventDefault();
+      sendChatMessage();
+    }
+  });
+
+  generatePlanBtn.addEventListener("click", async () => {
+    if (!selectedRunId || plannerBusy) {
+      return;
+    }
+    let force = false;
+    if (!chatReady) {
+      const confirmed = window.confirm(
+        "Some checklist items are still incomplete. Generate the plan anyway?"
+      );
+      if (!confirmed) {
+        return;
+      }
+      force = true;
+    }
+    showError(plannerError, "");
+    clearReportPanel();
+    approvedPlanVersion = null;
+    releasedCommit = null;
+    renderBudget(null);
+    plannerBusy = true;
+    updatePlannerControls();
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/plan/generate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(
+          plannerError,
+          extractErrorMessage(data, "Could not generate plan.")
+        );
+        return;
+      }
+      await Promise.all([
+        refreshRunDetail(selectedRunId),
+        refreshPlan(selectedRunId),
+        refreshRunsList(),
+      ]);
+    } catch (_err) {
+      showError(plannerError, "Network error generating plan.");
+    } finally {
+      plannerBusy = false;
+      updatePlannerControls();
+      await refreshKeysList();
+    }
+  });
+
+  extendPlanBtn.addEventListener("click", async () => {
+    if (!selectedRunId || plannerBusy) {
+      return;
+    }
+    const reqText = extendInput.value;
+    if (!reqText.trim()) {
+      return;
+    }
+    showError(plannerError, "");
+    plannerBusy = true;
+    updatePlannerControls();
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/plan/extend`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ request: reqText }),
+        }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(
+          plannerError,
+          extractErrorMessage(data, "Could not extend plan.")
+        );
+        return;
+      }
+      extendInput.value = "";
+      await Promise.all([
+        refreshRunDetail(selectedRunId),
+        refreshPlan(selectedRunId),
+        refreshChat(selectedRunId),
+        refreshRunsList(),
+      ]);
+    } catch (_err) {
+      showError(plannerError, "Network error extending plan.");
+    } finally {
+      plannerBusy = false;
+      updatePlannerControls();
+      await refreshKeysList();
     }
   });
 
@@ -706,6 +1186,10 @@
       return;
     }
     showError(actionError, "");
+    const fallbackWorkers = Array.from(
+      fallbackGroup.querySelectorAll("input[type='checkbox']:checked")
+    ).map((el) => el.value);
+
     try {
       const resp = await fetch(
         `/api/runs/${encodeURIComponent(selectedRunId)}/execute`,
@@ -716,6 +1200,8 @@
             worker: workerSelect.value,
             scenario: scenarioSelect.value,
             auto_approve: autoApproveCheckbox.checked,
+            review: aiReviewCheckbox.checked,
+            fallback_workers: fallbackWorkers,
           }),
         }
       );
@@ -874,6 +1360,8 @@
 
   refreshGlobalStatus();
   refreshRunsList();
+  refreshKeysList();
   setInterval(refreshGlobalStatus, 2000);
   setInterval(refreshRunsList, 5000);
+  setInterval(refreshKeysList, 5000);
 })();

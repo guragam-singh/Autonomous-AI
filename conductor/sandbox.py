@@ -121,7 +121,9 @@ async def ensure_sandbox(run_id: str, plan: Plan) -> None:
     (repo / ".gitignore").write_bytes(
         b"__pycache__/\n.pytest_cache/\n*.pyc\n.hub/runtime/\n"
     )
-    (repo / "pytest.ini").write_bytes(b"[pytest]\ntestpaths = api\n")
+    (repo / "pytest.ini").write_bytes(
+        b"[pytest]\nnorecursedirs = .hub .git node_modules venv .venv\n"
+    )
 
     contracts_dir = repo / ".hub" / "contracts"
     contracts_dir.mkdir(parents=True, exist_ok=True)
@@ -201,6 +203,52 @@ def set_good_sha(run_id: str, sha: str) -> None:
     sb = _load_sandbox_json(run_id)
     sb["good_integration_sha"] = sha
     _save_sandbox_json(run_id, sb)
+
+
+def set_plan_version(run_id: str, version: int) -> None:
+    """Update plan_version in sandbox.json if the sandbox exists."""
+    sb_path = sandbox_json_path(run_id)
+    if not sb_path.is_file():
+        return
+    sb = _load_sandbox_json(run_id)
+    sb["plan_version"] = version
+    _save_sandbox_json(run_id, sb)
+
+
+async def add_task_contracts(
+    run_id: str,
+    plan: Plan,
+    task_ids: list[str],
+) -> None:
+    """Write new task contracts to the integration worktree and commit them."""
+    repo = repo_dir(run_id)
+    sb_path = sandbox_json_path(run_id)
+    integ_wt = integration_worktree(run_id)
+    if (
+        not (repo / ".git").exists()
+        or not sb_path.is_file()
+        or not integ_wt.exists()
+    ):
+        raise LookupError("Sandbox does not exist")
+
+    contracts_dir = integ_wt / ".hub" / "contracts"
+    contracts_dir.mkdir(parents=True, exist_ok=True)
+    by_id = {task.id: task for task in plan.tasks}
+    for task_id in task_ids:
+        task = by_id.get(task_id)
+        if task is None:
+            continue
+        contract_file = contracts_dir / f"{task_id}.md"
+        ensure_inside(contract_file, integ_wt)
+        contract_file.write_bytes(render_contract(task, plan).encode("utf-8"))
+
+    await _git_checked(run_id, ["add", "-A"], cwd=integ_wt)
+    st = await git(run_id, ["status", "--porcelain"], cwd=integ_wt)
+    if st.stdout.strip():
+        msg = f"Conductor: contracts for {' '.join(task_ids)}"
+        await _git_checked(run_id, ["commit", "-m", msg], cwd=integ_wt)
+        new_sha = await _git_checked(run_id, ["rev-parse", "HEAD"], cwd=integ_wt)
+        set_good_sha(run_id, new_sha)
 
 
 async def restore_integration(run_id: str) -> None:

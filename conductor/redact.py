@@ -18,8 +18,14 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def _is_sensitive_key(key: Any) -> bool:
+def _is_sensitive_key(key: Any, value: Any) -> bool:
     lowered = str(key).lower()
+    if (
+        lowered in ("prompt_tokens", "completion_tokens")
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+    ):
+        return False
     return any(part in lowered for part in _SENSITIVE_KEY_PARTS)
 
 
@@ -35,7 +41,7 @@ def redact(obj: Any) -> Any:
     if isinstance(obj, dict):
         result: dict[Any, Any] = {}
         for k, v in obj.items():
-            if _is_sensitive_key(k):
+            if _is_sensitive_key(k, v):
                 result[k] = REDACTED
             else:
                 result[k] = redact(v)

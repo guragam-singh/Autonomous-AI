@@ -57,3 +57,21 @@ git -C data/runs/<run_id>/repo ls-tree -r --name-only integration
   - **Injection scan**: specs and plans are scanned for prompt-injection patterns and flagged on the plan.
   - **Budgets**: controlled by `CONDUCTOR_MAX_RUN_ATTEMPTS` (default `12`) and `CONDUCTOR_MAX_RUN_SECONDS` (default `3600.0`), plus `CONDUCTOR_WORKER_TIMEOUT` (default `600.0`).
   - **Approvals & auto-approve**: plans require approval before execution (**Approve plan**, or **Auto-approve (unattended)** when unflagged; auto-approve is refused if injection flags are present), and **Release to main** requires confirmation and release approval.
+
+## Batch 5: AI brain and quality loop
+
+- **API key pool & providers**:
+  - Four supported providers (`gemini`, `groq`, `openrouter`, `cerebras`). Model names are plain editable strings.
+  - Keys can be set via environment variables (see `.env.example`), a local `.env` file, or the **API keys** panel in the dashboard.
+  - **Storage note**: dashboard-added keys are stored **unencrypted** in the git-ignored `data/keys.json` file; environment keys come from `os.environ` or `.env`.
+  - **Privacy note**: project briefs, planner chat messages, task diffs, and agent questions are sent to the AI provider behind the active key; free tiers may use inputs for model training.
+  - **Failover**: on `429` rate limits or `5xx`/network errors, keys enter a temporary cooldown (or `exhausted` until UTC midnight on daily quota limits) and Conductor fails over to the next usable key; `401`/`403` marks a key `invalid` until replaced/tested.
+- **Planner chat & plan extension**:
+  - Use **Plan with AI** to interview and fill the 7-item checklist (`purpose`, `users`, `core_features`, `tech_stack`, `data`, `demo_scope`, `constraints`), then click **Generate plan** (or **Generate plan anyway** to force).
+  - Supported shape for AI-generated plans: a Python/`pytest` backend, optional static HTML/CSS/JS frontend, and docs.
+  - Use **Add feature** -> **Add tasks for this feature** to append new tasks to a `planned`, `stopped`, or `completed` plan (applies at task boundaries: stop, extend, resume).
+- **Quality loop & worker resilience**:
+  - **AI review**: enable **AI review (uses API keys)** to review task diffs before merging into `integration`.
+  - **Question loop**: coding agents can write `.hub/runtime/<task_id>-question.md` when blocked; the planner answers (up to `MAX_QUESTIONS_PER_TASK`) without consuming an attempt, falling back to a safe instruction if no key is available.
+  - **Fallback workers**: select fallback workers so rate-limited executions fail over automatically instead of stopping immediately.
+  - **Mock worker**: can also execute AI-generated plans by writing generic zone-scoped placeholder files when zones do not match the built-in Task Tracker layout.

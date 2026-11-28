@@ -132,8 +132,28 @@ def test_mock_worker_other_task_id_respects_zone() -> None:
     asyncio.run(worker.run(_job(run_id, "T4", wt4)))
     asyncio.run(worker.run(_job(run_id, "T5", wt5)))
 
-    assert (wt4 / "docs" / "T4.md").read_text(encoding="utf-8").strip() == "Mock output for T4"
-    assert not (wt5 / "docs" / "T5.md").exists()
+    assert (wt4 / "docs" / "mock_T4.txt").read_text(encoding="utf-8").strip() == "Mock output for T4"
+    assert (wt5 / "web" / "mock_T5.txt").read_text(encoding="utf-8").strip() == "Mock output for T5"
+
+
+def test_mock_files_zone_matching_and_new_scenarios(tmp_path: Path) -> None:
+    fixed = mock_files("T1", 1, "clean", ["api/"])
+    assert "api/tasks.py" in fixed
+
+    generic = mock_files("T1", 1, "clean", ["backend/"])
+    assert generic == {"backend/mock_T1.txt": "Mock output for T1\n"}
+
+    q_files = mock_files("T1", 1, "ask_question", ["api/"])
+    assert list(q_files.keys()) == [".hub/runtime/T1-question.md"]
+
+    wt = tmp_path / "wt_rl"
+    wt.mkdir()
+    rl_worker = MockWorker("rate_limit")
+    rl_res = asyncio.run(rl_worker.run(_job("run_20261128-000000_0001", "T1", wt, attempt=1)))
+    assert rl_res.status == "rate_limited"
+    ok_res = asyncio.run(rl_worker.run(_job("run_20261128-000000_0001", "T1", wt, attempt=2)))
+    assert ok_res.status == "ok"
+    assert (wt / "api" / "tasks.py").is_file()
 
 
 def test_mock_files_secret_leak_scenario() -> None:

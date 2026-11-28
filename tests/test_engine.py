@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,8 @@ import conductor.policy as policy
 from conductor.adapters import CliWorker, clear_agent_cache
 from conductor.config import get_runs_dir
 from conductor.engine import execute_plan
+from conductor.keys import add_key, reset_state
+from conductor.plan import PlanInput, TaskInput
 from conductor.planner import create_plan, get_plan
 from conductor.policy import PolicyViolation, grant_approval
 from conductor.report import get_report, report_path
@@ -27,7 +30,8 @@ from conductor.sandbox import (
 from conductor.stop import clear_stop, request_stop
 from conductor.tasks import TaskState
 from conductor.trace import read_records, verify_trace
-from conductor.workers import Job, MockWorker, WorkerResult
+from conductor.workers import Job, MockWorker, WorkerResult, write_worktree_file
+from tests.fake_llm import FakeLLM, configure_fake_providers
 from tests.helpers import fake_spec
 
 requires_git = pytest.mark.skipif(
@@ -42,9 +46,11 @@ def _env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
     clear_stop()
     clear_agent_cache()
+    reset_state()
     yield
     clear_stop()
     clear_agent_cache()
+    reset_state()
 
 
 class AlwaysBuggyWorker:
@@ -418,3 +424,222 @@ def test_replan_clears_sandbox_and_report() -> None:
     assert not worktrees_dir(run_id).exists()
     assert not sandbox_json_path(run_id).exists()
     assert not report_path(run_id).exists()
+
+
+@requires_git
+def test_engine_ask_question_fallback_and_with_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No keys -> fallback answer
+    run = create_run("Question fallback", "Spec")
+    run_id = run["id"]
+    plan = create_plan(run_id, None)
+    grant_approval(run_id, "plan", plan.version, "user")
+
+    asyncio.run(execute_plan(run_id, MockWorker("ask_question"), "ask_question"))
+    assert get_run(run_id)["status"] == "completed"
+    t1 = next(t for t in get_plan(run_id).tasks if t.id == "T1")
+    assert t1.attempts == 1
+    assert t1.questions == 1
+    records = read_records(run_id)
+    q_ans = next(r for r in records if r["type"] == "question_answered")
+    assert q_ans["data"]["answered_by"] == "fallback"
+    assert not (integration_worktree(run_id) / ".hub" / "runtime" / "T1-question.md").exists()
+
+    # With FakeLLM configured
+    with FakeLLM() as fake:
+        configure_fake_providers(monkeypatch, fake.url)
+        add_key("gemini", "good-0001")
+        fake.set_responder(lambda _m, _msgs: "Target Python 3.12.")
+
+        run2 = create_run("Question LLM", "Spec")
+        run_id2 = run2["id"]
+        plan2 = create_plan(run_id2, None)
+        grant_approval(run_id2, "plan", plan2.version, "user")
+        asyncio.run(execute_plan(run_id2, MockWorker("ask_question"), "ask_question"))
+
+        assert get_run(run_id2)["status"] == "completed"
+        q_ans2 = next(
+            r for r in read_records(run_id2) if r["type"] == "question_answered"
+        )
+        assert q_ans2["data"]["answered_by"].startswith("gemini/")
+
+
+class AlwaysAskingWorker:
+    name: str = "mock"
+
+    async def run(self, job: Job) -> WorkerResult:
+        await MockWorker("clean").run(job)
+        write_worktree_file(
+            job.worktree,
+            f".hub/runtime/{job.task_id}-question.md",
+            "Question again?\n",
+        )
+        return WorkerResult("ok", "wrote files and question")
+
+
+@requires_git
+def test_engine_question_cap_ignores_third_question() -> None:
+    run = create_run("Question cap", "Spec")
+    run_id = run["id"]
+    plan = create_plan(run_id, None)
+    grant_approval(run_id, "plan", plan.version, "user")
+
+    asyncio.run(execute_plan(run_id, AlwaysAskingWorker(), "clean"))
+    assert get_run(run_id)["status"] == "completed"
+    t1 = next(t for t in get_plan(run_id).tasks if t.id == "T1")
+    assert t1.attempts == 1
+    assert t1.questions == 2
+    assert any(r["type"] == "question_ignored" for r in read_records(run_id))
+
+
+@requires_git
+def test_engine_rate_limit_failover_and_without_fallback() -> None:
+    # With fallback
+    run = create_run("Failover run", "Spec")
+    run_id = run["id"]
+    plan = create_plan(run_id, None)
+    grant_approval(run_id, "plan", plan.version, "user")
+
+    asyncio.run(
+        execute_plan(
+            run_id,
+            MockWorker("rate_limit"),
+            "rate_limit",
+            fallbacks=[MockWorker("clean")],
+        )
+    )
+    assert get_run(run_id)["status"] == "completed"
+    t1 = next(t for t in get_plan(run_id).tasks if t.id == "T1")
+    assert t1.attempts == 1
+    failovers = [
+        r for r in read_records(run_id) if r["type"] == "worker_failover"
+    ]
+    assert len(failovers) == 1
+    assert failovers[0]["data"]["from"] == "mock"
+    assert failovers[0]["data"]["to"] == "mock"
+
+    # Without fallback -> stopped, attempts 0
+    run2 = create_run("No fallback", "Spec")
+    run_id2 = run2["id"]
+    plan2 = create_plan(run_id2, None)
+    grant_approval(run_id2, "plan", plan2.version, "user")
+
+    asyncio.run(execute_plan(run_id2, MockWorker("rate_limit"), "rate_limit"))
+    assert get_run(run_id2)["status"] == "stopped"
+    t1_2 = next(t for t in get_plan(run_id2).tasks if t.id == "T1")
+    assert t1_2.status == TaskState.PLANNED
+    assert t1_2.attempts == 0
+
+
+@requires_git
+def test_engine_ai_review_paths_and_report_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Blocker on first review then approve
+    with FakeLLM() as fake:
+        configure_fake_providers(monkeypatch, fake.url)
+        add_key("gemini", "good-0001")
+        calls = {"n": 0}
+
+        def rev_responder(_m, _msgs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps(
+                    {
+                        "verdict": "changes",
+                        "issues": [{"severity": "blocker", "text": "Fix bug"}],
+                    }
+                )
+            return json.dumps({"verdict": "approve", "issues": []})
+
+        fake.set_responder(rev_responder)
+        run1 = create_run("Review reject then ok", "Spec")
+        rid1 = run1["id"]
+        p1 = create_plan(rid1, None)
+        grant_approval(rid1, "plan", p1.version, "user")
+        asyncio.run(execute_plan(rid1, MockWorker("clean"), "clean", review=True))
+
+        assert get_run(rid1)["status"] == "completed"
+        t1 = next(t for t in get_plan(rid1).tasks if t.id == "T1")
+        assert t1.attempts == 2
+        t1_reviews = [
+            r
+            for r in read_records(rid1)
+            if r["type"] == "review_finished" and r["data"]["task_id"] == "T1"
+        ]
+        assert len(t1_reviews) == 2
+
+        report_txt = get_report(rid1)
+        assert "- reviews rejected: 1" in report_txt
+        assert "- reviews skipped: 0" in report_txt
+        assert "- questions answered: 0" in report_txt
+        assert "- worker failovers: 0" in report_txt
+        assert "- LLM calls:" in report_txt
+
+        # 2. Approve every time -> attempts == 1
+        fake.set_responder(
+            lambda _m, _msgs: json.dumps({"verdict": "approve", "issues": []})
+        )
+        run2 = create_run("Review approve", "Spec")
+        rid2 = run2["id"]
+        p2 = create_plan(rid2, None)
+        grant_approval(rid2, "plan", p2.version, "user")
+        asyncio.run(execute_plan(rid2, MockWorker("clean"), "clean", review=True))
+        assert next(t for t in get_plan(rid2).tasks if t.id == "T1").attempts == 1
+
+        # 3. Invalid JSON from reviewer -> review_skipped
+        fake.set_responder(lambda _m, _msgs: "not json")
+        run3 = create_run("Review invalid json", "Spec")
+        rid3 = run3["id"]
+        p3 = create_plan(rid3, None)
+        grant_approval(rid3, "plan", p3.version, "user")
+        asyncio.run(execute_plan(rid3, MockWorker("clean"), "clean", review=True))
+        assert get_run(rid3)["status"] == "completed"
+        assert any(r["type"] == "review_skipped" for r in read_records(rid3))
+
+    # 4. No keys -> review_skipped for each task
+    reset_state()
+    run4 = create_run("Review no keys", "Spec")
+    rid4 = run4["id"]
+    p4 = create_plan(rid4, None)
+    grant_approval(rid4, "plan", p4.version, "user")
+    asyncio.run(execute_plan(rid4, MockWorker("clean"), "clean", review=True))
+    assert get_run(rid4)["status"] == "completed"
+    skips = [r for r in read_records(rid4) if r["type"] == "review_skipped"]
+    assert len(skips) == 3
+
+
+@requires_git
+def test_engine_generated_plan_with_generic_mock_files() -> None:
+    run = create_run("Custom zones", "Spec")
+    run_id = run["id"]
+    plan = create_plan(
+        run_id,
+        PlanInput(
+            tasks=[
+                TaskInput(
+                    id="T1",
+                    title="Backend",
+                    role="backend",
+                    depends_on=[],
+                    zone=["backend/"],
+                    definition_of_done=["Backend done"],
+                ),
+                TaskInput(
+                    id="T2",
+                    title="Frontend",
+                    role="frontend",
+                    depends_on=["T1"],
+                    zone=["frontend/"],
+                    definition_of_done=["Frontend done"],
+                ),
+            ]
+        ),
+    )
+    grant_approval(run_id, "plan", plan.version, "user")
+    asyncio.run(execute_plan(run_id, MockWorker("clean"), "clean"))
+    assert get_run(run_id)["status"] == "completed"
+    integ = integration_worktree(run_id)
+    assert (integ / "backend" / "mock_T1.txt").is_file()
+    assert (integ / "frontend" / "mock_T2.txt").is_file()

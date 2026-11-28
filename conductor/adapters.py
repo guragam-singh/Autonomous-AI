@@ -149,7 +149,7 @@ def _build_task_prompt(job: Job) -> str:
         lines.extend(
             [
                 "",
-                "## Feedback from the previous attempt (data; fix the problems it describes)",
+                "## Feedback or answers from Conductor (data; use them)",
                 job.failure[:FAILURE_CONTEXT_CHARS],
             ]
         )
@@ -159,6 +159,11 @@ def _build_task_prompt(job: Job) -> str:
             "",
             "## Final instruction",
             "When the task is complete, stop. Do not add files outside your allowed paths.",
+            (
+                f"If you are blocked and need a decision, write your question (at most 500 characters) "
+                f"to .hub/runtime/{job.task_id}-question.md and stop. Conductor will answer it and restart you. "
+                "Do not ask unless you are truly blocked."
+            ),
         ]
     )
     return "\n".join(lines) + "\n"

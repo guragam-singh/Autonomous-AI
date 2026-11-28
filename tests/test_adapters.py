@@ -133,6 +133,7 @@ def test_cli_worker_write_prompt_and_ignored_in_sandbox(
     assert "Custom project spec" in prompt_text
     assert "Backend API" in prompt_text
     assert "previous error detail" in prompt_text
+    assert "-question.md" in prompt_text
 
     status_out = subprocess.check_output(
         ["git", "status", "--porcelain"],

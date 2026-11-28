@@ -7,16 +7,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Request, status
+from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+import conductor.keys as keys
+import conductor.llm as llm
+import conductor.planner_ai as planner_ai
 from conductor import __version__
 from conductor.adapters import AGENT_SPECS, detect_agents, get_worker
 from conductor.engine import execute_plan
 from conductor.events import record_event, subscribe, unsubscribe
+from conductor.llm import AllKeysFailed
 from conductor.planner import PlanRejected, RunBusy, create_plan, get_plan, save_plan
+from conductor.planner_ai import PlannerBusy, PlannerError, PlannerNotReady
 from conductor.policy import PolicyViolation, grant_approval, is_approved
 from conductor.report import get_report
 from conductor.runs import create_run, get_run, list_runs, update_status
@@ -72,9 +77,18 @@ class StopRequest(BaseModel):
 class ExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    scenario: Literal["clean", "test_failure", "scope_violation", "secret_leak"] = "clean"
+    scenario: Literal[
+        "clean",
+        "test_failure",
+        "scope_violation",
+        "secret_leak",
+        "ask_question",
+        "rate_limit",
+    ] = "clean"
     worker: str = "mock"
     auto_approve: bool = False
+    review: bool = False
+    fallback_workers: list[str] = Field(default_factory=list)
 
     @field_validator("worker")
     @classmethod
@@ -83,11 +97,50 @@ class ExecuteRequest(BaseModel):
             raise ValueError(f"Unknown worker: {value!r}")
         return value
 
+    @field_validator("fallback_workers")
+    @classmethod
+    def validate_fallbacks(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for name in values:
+            if name != "mock" and name not in AGENT_SPECS:
+                raise ValueError(f"Unknown fallback worker: {name!r}")
+            if name in seen:
+                raise ValueError(f"Duplicate fallback worker: {name!r}")
+            seen.add(name)
+        return values
+
 
 class ApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     gate: Literal["plan", "release"]
+
+
+class AddKeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    key: str
+    label: str = ""
+    model: str = ""
+
+
+class ChatMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str
+
+
+class GeneratePlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+
+
+class ExtendPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request: str
 
 
 @asynccontextmanager
@@ -175,6 +228,66 @@ def api_status() -> dict[str, Any]:
 @app.get("/api/agents")
 async def api_agents() -> list[dict[str, Any]]:
     return await detect_agents()
+
+
+@app.get("/api/keys")
+def api_list_keys() -> list[dict[str, Any]]:
+    return [keys.public_view(entry) for entry in keys.load_entries()]
+
+
+@app.post("/api/keys", status_code=status.HTTP_201_CREATED)
+def api_add_key(payload: AddKeyRequest) -> dict[str, Any]:
+    try:
+        entry = keys.add_key(
+            payload.provider,
+            payload.key,
+            payload.label,
+            payload.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return keys.public_view(entry)
+
+
+@app.post("/api/keys/{key_id}/test")
+async def api_test_key(key_id: str) -> dict[str, Any]:
+    try:
+        keys.get_entry(key_id)
+    except (ValueError, LookupError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Key not found",
+        ) from exc
+    return await llm.test_key(key_id)
+
+
+@app.delete("/api/keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+def api_delete_key(key_id: str) -> Response:
+    try:
+        entry = keys.get_entry(key_id)
+    except (ValueError, LookupError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Key not found",
+        ) from exc
+
+    if entry.source == "env":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Key comes from the environment",
+        )
+
+    try:
+        keys.delete_key(key_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Key not found",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.post("/api/runs", status_code=status.HTTP_201_CREATED)
@@ -272,6 +385,122 @@ def api_get_plan(run_id: str) -> dict[str, Any]:
     return plan.model_dump(mode="json")
 
 
+def _ensure_planner_can_run(run_id: str) -> None:
+    run = _get_run_or_404(run_id)
+    if get_stop_state()["stop_requested"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stop is active; resume first",
+        )
+    if run.get("status") == "running" or run_id in running_run_ids():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run is already running",
+        )
+
+
+def _handle_planner_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, PlannerBusy):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Planner is busy",
+        )
+    if isinstance(exc, RunBusy):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run is already running",
+        )
+    if isinstance(exc, PlannerNotReady):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Planner is not ready", "unknown": exc.unknown},
+        )
+    if isinstance(exc, PlanRejected):
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"message": "Plan rejected", "errors": exc.errors},
+        )
+    if isinstance(exc, AllKeysFailed):
+        if not exc.attempts:
+            return HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No usable API key. Add one in the API keys panel.",
+            )
+        kinds = ", ".join(str(a.get("kind", "error")) for a in exc.attempts)
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"All API keys failed: {kinds}",
+        )
+    if isinstance(exc, PlannerError):
+        msg = str(exc)
+        if (
+            msg in ("No plan to extend", "Run is running", "Execution failed; create a new plan")
+            or msg.startswith("Cannot extend plan")
+        ):
+            return HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=msg,
+            )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=msg,
+        )
+    if isinstance(exc, ValueError):
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Planner failed",
+    )
+
+
+@app.get("/api/runs/{run_id}/chat")
+def api_get_chat(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    return planner_ai.get_chat(run_id)
+
+
+@app.post("/api/runs/{run_id}/chat")
+async def api_post_chat(
+    run_id: str,
+    payload: ChatMessageRequest,
+) -> dict[str, Any]:
+    _ensure_planner_can_run(run_id)
+    try:
+        return await planner_ai.chat_turn(run_id, payload.message)
+    except Exception as exc:
+        raise _handle_planner_exception(exc) from exc
+
+
+@app.post("/api/runs/{run_id}/plan/generate", status_code=status.HTTP_201_CREATED)
+async def api_generate_plan(
+    run_id: str,
+    payload: GeneratePlanRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    _ensure_planner_can_run(run_id)
+    force = payload.force if payload is not None else False
+    try:
+        plan = await planner_ai.generate_plan(run_id, force=force)
+    except Exception as exc:
+        raise _handle_planner_exception(exc) from exc
+    return plan.model_dump(mode="json")
+
+
+@app.post("/api/runs/{run_id}/plan/extend", status_code=status.HTTP_201_CREATED)
+async def api_extend_plan(
+    run_id: str,
+    payload: ExtendPlanRequest,
+) -> dict[str, Any]:
+    _ensure_planner_can_run(run_id)
+    try:
+        plan = await planner_ai.extend_plan(run_id, payload.request)
+    except Exception as exc:
+        raise _handle_planner_exception(exc) from exc
+    return plan.model_dump(mode="json")
+
+
 @app.post("/api/runs/{run_id}/execute", status_code=status.HTTP_202_ACCEPTED)
 async def api_execute_plan(
     run_id: str,
@@ -290,6 +519,14 @@ async def api_execute_plan(
     worker_name = parsed.worker
     scenario = parsed.scenario
     auto_approve = parsed.auto_approve
+    review = parsed.review
+    fallback_names = parsed.fallback_workers
+
+    if worker_name in fallback_names:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Fallback worker must not equal the main worker",
+        )
 
     if worker_name != "mock" and scenario != "clean":
         raise HTTPException(
@@ -343,6 +580,21 @@ async def api_execute_plan(
                 detail=f"{worker_name} CLI not found on PATH",
             )
 
+    for fb_name in fallback_names:
+        if fb_name != "mock":
+            fb_spec = AGENT_SPECS[fb_name]
+            if shutil.which(fb_spec.executable) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{fb_name} CLI not found on PATH",
+                )
+
+    if review and not any(keys.usable(e) for e in keys.load_entries()):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="AI review needs at least one usable API key",
+        )
+
     if not is_approved(run_id, "plan", plan.version):
         if auto_approve and plan.flags:
             raise HTTPException(
@@ -360,8 +612,15 @@ async def api_execute_plan(
                 detail="Plan not approved",
             )
 
+    fallback_workers = [get_worker(fb_name, "clean") for fb_name in fallback_names]
     task = asyncio.create_task(
-        execute_plan(run_id, get_worker(worker_name, scenario), scenario)
+        execute_plan(
+            run_id,
+            get_worker(worker_name, scenario),
+            scenario,
+            review=review,
+            fallbacks=fallback_workers,
+        )
     )
     register_task(run_id, task)
     # Yield once so the task enters its try/except block before any immediate stop.

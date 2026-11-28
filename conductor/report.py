@@ -92,6 +92,35 @@ async def write_report(run_id: str) -> None:
     rate_limits = sum(
         1 for r in records if r.get("type") == "worker_rate_limited"
     )
+    reviews_rejected = sum(
+        1
+        for r in records
+        if r.get("type") == "review_finished"
+        and r.get("data", {}).get("verdict") == "changes"
+    )
+    reviews_skipped = sum(
+        1 for r in records if r.get("type") == "review_skipped"
+    )
+    questions_answered = sum(
+        1 for r in records if r.get("type") == "question_answered"
+    )
+    worker_failovers = sum(
+        1 for r in records if r.get("type") == "worker_failover"
+    )
+    llm_calls = [r for r in records if r.get("type") == "llm_call"]
+    llm_call_count = len(llm_calls)
+    llm_prompt_tokens = sum(
+        v
+        for r in llm_calls
+        if isinstance((v := r.get("data", {}).get("prompt_tokens")), int)
+        and not isinstance(v, bool)
+    )
+    llm_completion_tokens = sum(
+        v
+        for r in llm_calls
+        if isinstance((v := r.get("data", {}).get("completion_tokens")), int)
+        and not isinstance(v, bool)
+    )
 
     approval_events = [r for r in records if r.get("type") == "approval_granted"]
     budget_events = [r for r in records if r.get("type") == "budget_status"]
@@ -153,6 +182,11 @@ async def write_report(run_id: str) -> None:
             f"- merges rolled back: {rollbacks}",
             f"- test runs: {tests_total} (passed {tests_passed}, failed {tests_failed})",
             f"- worker rate limits: {rate_limits}",
+            f"- reviews rejected: {reviews_rejected}",
+            f"- reviews skipped: {reviews_skipped}",
+            f"- questions answered: {questions_answered}",
+            f"- worker failovers: {worker_failovers}",
+            f"- LLM calls: {llm_call_count} (prompt tokens {llm_prompt_tokens}, completion tokens {llm_completion_tokens})",
             "",
             "## Policy",
             f"- Injection scan flags: {flags_str}",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -11,7 +11,14 @@ from conductor.gitops import ensure_inside
 from conductor.planner import get_plan
 from conductor.stop import get_stop_state
 
-_VALID_SCENARIOS = {"clean", "test_failure", "scope_violation", "secret_leak"}
+_VALID_SCENARIOS = {
+    "clean",
+    "test_failure",
+    "scope_violation",
+    "secret_leak",
+    "ask_question",
+    "rate_limit",
+}
 
 _T1_API_TASKS_CLEAN = '''"""In-memory task store for the Task Tracker demo."""
 from dataclasses import dataclass
@@ -141,6 +148,7 @@ class Job:
     failure: str | None
     timeout: float
     spec: str = ""
+    zone: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -165,14 +173,32 @@ def write_worktree_file(worktree: Path, rel_path: str, content: str) -> Path:
     return target
 
 
-def mock_files(task_id: str, attempt: int, scenario: str) -> dict[str, str]:
+def _generic_mock_file(task_id: str, zone: list[str] | None) -> dict[str, str]:
+    if not zone:
+        return {}
+    return {f"{zone[0]}mock_{task_id}.txt": f"Mock output for {task_id}\n"}
+
+
+def mock_files(
+    task_id: str,
+    attempt: int,
+    scenario: str,
+    zone: list[str] | None = None,
+) -> dict[str, str]:
     """Return relative-path -> content map for the mock worker and fake agent."""
     if scenario not in _VALID_SCENARIOS:
         raise ValueError(f"Unknown scenario: {scenario!r}")
 
+    if scenario == "ask_question" and task_id == "T1" and attempt == 1:
+        return {
+            ".hub/runtime/T1-question.md": (
+                "Which Python version should the API target?\n"
+            )
+        }
+
     if task_id == "T1":
         use_buggy = scenario == "test_failure" and attempt == 1
-        files: dict[str, str] = {
+        fixed: dict[str, str] = {
             "api/__init__.py": "",
             "api/tasks.py": (
                 _T1_API_TASKS_BUGGY if use_buggy else _T1_API_TASKS_CLEAN
@@ -181,24 +207,34 @@ def mock_files(task_id: str, attempt: int, scenario: str) -> dict[str, str]:
         }
         if scenario == "secret_leak" and attempt == 1:
             fake_key = "AI" + "za" + "S" + "y" + "D" + "x" * 32
-            files["api/config.py"] = f'API_KEY = "{fake_key}"\n'
-        return files
+            fixed["api/config.py"] = f'API_KEY = "{fake_key}"\n'
+        if zone is not None and check_zone(list(fixed.keys()), zone):
+            return _generic_mock_file(task_id, zone)
+        return fixed
 
     if task_id == "T2":
-        files = {"web/index.html": _T2_WEB_INDEX}
+        if zone is not None and check_zone(["web/index.html"], zone):
+            return _generic_mock_file(task_id, zone)
+        fixed = {"web/index.html": _T2_WEB_INDEX}
         if scenario == "scope_violation" and attempt == 1:
-            files["api/tasks.py"] = (
+            fixed["api/tasks.py"] = (
                 _T1_API_TASKS_CLEAN + "\n# modified by T2\n"
             )
-        return files
+        return fixed
 
     if task_id == "T3":
-        return {"docs/README.md": _T3_DOCS_README}
+        fixed = {"docs/README.md": _T3_DOCS_README}
+        if zone is not None and check_zone(list(fixed.keys()), zone):
+            return _generic_mock_file(task_id, zone)
+        return fixed
 
-    return {f"docs/{task_id}.md": f"Mock output for {task_id}\n"}
+    return _generic_mock_file(task_id, zone)
 
 
 def _task_zones_for_job(job: Job) -> list[str]:
+    if job.zone:
+        return list(job.zone)
+
     try:
         plan = get_plan(job.run_id)
         for task in plan.tasks:
@@ -246,14 +282,17 @@ class MockWorker:
             if get_stop_state()["stop_requested"]:
                 return WorkerResult("error", "stop requested")
 
-        files = mock_files(job.task_id, job.attempt, self.scenario)
-        if job.task_id not in ("T1", "T2", "T3"):
-            rel_path = f"docs/{job.task_id}.md"
-            ensure_inside(job.worktree / rel_path, job.worktree)
-            zones = _task_zones_for_job(job)
-            if not zones or check_zone([rel_path], zones):
-                files = {}
+        if self.scenario == "rate_limit" and job.task_id == "T1" and job.attempt == 1:
+            return WorkerResult("rate_limited", "429 mock rate limit")
 
+        zones = _task_zones_for_job(job)
+        zone_arg: list[str] | None = zones if zones else (
+            None if job.task_id in ("T1", "T2", "T3") else []
+        )
+        effective_attempt = job.attempt
+        if self.scenario == "ask_question" and job.failure:
+            effective_attempt = max(2, job.attempt + 1)
+        files = mock_files(job.task_id, effective_attempt, self.scenario, zone_arg)
         for rel_path, content in files.items():
             write_worktree_file(job.worktree, rel_path, content)
 

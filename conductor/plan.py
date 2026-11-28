@@ -57,6 +57,7 @@ class PlanInput(BaseModel):
 class Task(TaskInput):
     status: TaskState = TaskState.PLANNED
     attempts: int = 0
+    questions: int = 0
 
 
 class Plan(BaseModel):
@@ -177,7 +178,10 @@ def _find_cycle_ids(tasks: list[TaskInput], unique_ids: set[str]) -> list[str]:
     return sorted(remaining)
 
 
-def validate_plan(plan_input: PlanInput | dict[str, Any]) -> list[str]:
+def validate_plan(
+    plan_input: PlanInput | dict[str, Any],
+    frozen: frozenset[str] = frozenset(),
+) -> list[str]:
     """Validate a plan against all structural, graph, and zone rules."""
     if isinstance(plan_input, dict):
         try:
@@ -217,6 +221,8 @@ def validate_plan(plan_input: PlanInput | dict[str, Any]) -> list[str]:
     for idx, task_a in enumerate(tasks):
         for task_b in tasks[idx + 1 :]:
             if task_a.id == task_b.id:
+                continue
+            if task_a.id in frozen or task_b.id in frozen:
                 continue
             for za in task_a.zone:
                 for zb in task_b.zone:
