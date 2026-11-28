@@ -7,11 +7,12 @@ HOST: str = "127.0.0.1"
 DEFAULT_PORT: int = 8765
 
 MAX_ATTEMPTS: int = 3
-WORKER_TIMEOUT_SECONDS: int = 600
 TEST_TIMEOUT_SECONDS: int = 120
 GIT_TIMEOUT_SECONDS: int = 60
 OUTPUT_TAIL_CHARS: int = 1500
 FAILURE_CONTEXT_CHARS: int = 4000
+PROMPT_SPEC_CHARS: int = 4000
+LOG_CAP_BYTES: int = 200000
 
 
 def get_data_dir() -> Path:
@@ -27,6 +28,30 @@ def get_sim_delay() -> float:
     raw = os.environ.get("CONDUCTOR_SIM_DELAY", "").strip()
     if not raw:
         return 1.0
+    return float(raw)
+
+
+def get_worker_timeout() -> float:
+    """Return the worker timeout in seconds from CONDUCTOR_WORKER_TIMEOUT."""
+    raw = os.environ.get("CONDUCTOR_WORKER_TIMEOUT", "").strip()
+    if not raw:
+        return 600.0
+    return float(raw)
+
+
+def get_max_run_attempts() -> int:
+    """Return max worker attempts per execution from CONDUCTOR_MAX_RUN_ATTEMPTS."""
+    raw = os.environ.get("CONDUCTOR_MAX_RUN_ATTEMPTS", "").strip()
+    if not raw:
+        return 12
+    return int(raw)
+
+
+def get_max_run_seconds() -> float:
+    """Return max run duration in seconds from CONDUCTOR_MAX_RUN_SECONDS."""
+    raw = os.environ.get("CONDUCTOR_MAX_RUN_SECONDS", "").strip()
+    if not raw:
+        return 3600.0
     return float(raw)
 
 

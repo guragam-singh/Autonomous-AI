@@ -27,3 +27,7 @@ packages = ["conductor"]
 
 [tool.setuptools.package-data]
 conductor = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

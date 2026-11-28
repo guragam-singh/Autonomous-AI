@@ -60,6 +60,8 @@ def test_sandbox_lifecycle(tmp_path: Path) -> None:
         text=True,
     ).splitlines()
     assert ".hub/contracts/T1.md" in main_files
+    gitignore_text = (repo / ".gitignore").read_text(encoding="utf-8")
+    assert ".hub/runtime/" in gitignore_text
 
     wt_t1 = asyncio.run(ensure_task_worktree(run_id, "T1"))
     assert wt_t1.exists()

@@ -78,17 +78,30 @@
 
           <div class="detail-actions">
             <button id="create-plan-btn" type="button" class="btn btn-primary">Create mock plan</button>
-            <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
+            <button id="approve-plan-btn" type="button" class="btn btn-secondary">Approve plan</button>
+            <span id="approval-status" class="approval-status muted-text"></span>
+            <label class="scenario-label" for="worker-select">Worker</label>
+            <select id="worker-select" class="scenario-select">
+              <option value="mock">Mock (no AI)</option>
+            </select>
             <label class="scenario-label" for="scenario-select">Scenario</label>
             <select id="scenario-select" class="scenario-select">
               <option value="clean">Clean run</option>
               <option value="test_failure">Test failure (T1)</option>
               <option value="scope_violation">Scope violation (T2)</option>
+              <option value="secret_leak">Secret leak (T1)</option>
             </select>
+            <label class="checkbox-label" for="auto-approve-checkbox">
+              <input id="auto-approve-checkbox" type="checkbox">
+              <span>Auto-approve (unattended)</span>
+            </label>
+            <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
+            <button id="release-btn" type="button" class="btn btn-secondary">Release to main</button>
+            <span id="release-status" class="release-status"></span>
             <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
             <span id="verify-result" class="verify-result" aria-live="polite"></span>
           </div>
-          <p class="worker-note">Worker: mock (no AI)</p>
+          <p id="worker-note" class="worker-note">Worker: mock (no AI)</p>
           <p id="action-error" class="form-error hidden" role="alert"></p>
         </section>
 
@@ -97,6 +110,8 @@
             <h3 class="section-title">Plan</h3>
             <span id="plan-version" class="plan-version muted-text"></span>
           </div>
+          <p id="plan-flags" class="form-error hidden"></p>
+          <p id="budget-line" class="budget-line muted-text">Budget: n/a</p>
           <p id="plan-empty" class="muted-text">No plan yet</p>
           <div id="plan-table-wrap" class="plan-table-wrap hidden">
             <table class="plan-table">

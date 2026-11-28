@@ -73,6 +73,11 @@ async def write_report(run_id: str) -> None:
         for r in records
         if r.get("type") == "zone_check" and r.get("data", {}).get("ok") is False
     )
+    secret_failed = sum(
+        1
+        for r in records
+        if r.get("type") == "secret_scan" and r.get("data", {}).get("ok") is False
+    )
     rollbacks = sum(
         1 for r in records if r.get("type") == "merge_rolled_back"
     )
@@ -84,15 +89,27 @@ async def write_report(run_id: str) -> None:
     tests_failed = sum(
         1 for r in test_events if r.get("data", {}).get("passed") is False
     )
+    rate_limits = sum(
+        1 for r in records if r.get("type") == "worker_rate_limited"
+    )
+
+    approval_events = [r for r in records if r.get("type") == "approval_granted"]
+    budget_events = [r for r in records if r.get("type") == "budget_status"]
 
     verification = verify_trace(run_id)
     valid_text = "yes" if verification["valid"] else "no"
+
+    worker_line = (
+        f"- Worker: {worker_name} (scenario: {scenario})"
+        if worker_name == "mock"
+        else f"- Worker: {worker_name}"
+    )
 
     lines: list[str] = [
         f"# Run report: {run['title']}",
         f"- Run: {run_id}",
         f"- Plan version: {plan.version}",
-        f"- Worker: {worker_name} (scenario: {scenario})",
+        worker_line,
         f"- Result: {result_status}",
         f"- Started: {started_ts}   Finished: {finished_ts}",
         "",
@@ -117,13 +134,45 @@ async def write_report(run_id: str) -> None:
     else:
         lines.append("- none")
 
+    flags_str = ", ".join(plan.flags) if plan.flags else "none"
+    if budget_events:
+        b = budget_events[-1].get("data", {})
+        budget_str = (
+            f"attempts {b.get('attempts_used', 0)}/{b.get('attempts_max', 0)}, "
+            f"seconds {b.get('seconds_used', 0)}/{b.get('seconds_max', 0)}"
+        )
+    else:
+        budget_str = "n/a"
+
     lines.extend(
         [
             "",
             "## Events",
             f"- zone checks failed: {zone_failed}",
+            f"- secret scans failed: {secret_failed}",
             f"- merges rolled back: {rollbacks}",
             f"- test runs: {tests_total} (passed {tests_passed}, failed {tests_failed})",
+            f"- worker rate limits: {rate_limits}",
+            "",
+            "## Policy",
+            f"- Injection scan flags: {flags_str}",
+        ]
+    )
+
+    if approval_events:
+        lines.append("- Approvals:")
+        for ev in approval_events:
+            d = ev.get("data", {})
+            lines.append(
+                f"  - {d.get('gate')} v{d.get('version')} by {ev.get('actor')} at {ev.get('ts')}"
+            )
+    else:
+        lines.append("- Approvals: none")
+
+    lines.append(f"- Budget (last status): {budget_str}")
+
+    lines.extend(
+        [
             "",
             "## Audit trail",
             f"Chain valid: {valid_text} ({verification['records']} records)",

@@ -11,7 +11,7 @@ from conductor.gitops import ensure_inside
 from conductor.planner import get_plan
 from conductor.stop import get_stop_state
 
-_VALID_SCENARIOS = {"clean", "test_failure", "scope_violation"}
+_VALID_SCENARIOS = {"clean", "test_failure", "scope_violation", "secret_leak"}
 
 _T1_API_TASKS_CLEAN = '''"""In-memory task store for the Task Tracker demo."""
 from dataclasses import dataclass
@@ -140,12 +140,15 @@ class Job:
     attempt: int
     failure: str | None
     timeout: float
+    spec: str = ""
 
 
 @dataclass
 class WorkerResult:
     status: str
     message: str
+    output_tail: str = ""
+    log: str | None = None
 
 
 class WorkerAdapter(Protocol):
@@ -162,14 +165,37 @@ def write_worktree_file(worktree: Path, rel_path: str, content: str) -> Path:
     return target
 
 
-def _append_worktree_line(worktree: Path, rel_path: str, line: str) -> Path:
-    target = ensure_inside(worktree / rel_path, worktree)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    existing = target.read_text(encoding="utf-8") if target.exists() else ""
-    if existing and not existing.endswith("\n"):
-        existing += "\n"
-    target.write_bytes((existing + line + "\n").encode("utf-8"))
-    return target
+def mock_files(task_id: str, attempt: int, scenario: str) -> dict[str, str]:
+    """Return relative-path -> content map for the mock worker and fake agent."""
+    if scenario not in _VALID_SCENARIOS:
+        raise ValueError(f"Unknown scenario: {scenario!r}")
+
+    if task_id == "T1":
+        use_buggy = scenario == "test_failure" and attempt == 1
+        files: dict[str, str] = {
+            "api/__init__.py": "",
+            "api/tasks.py": (
+                _T1_API_TASKS_BUGGY if use_buggy else _T1_API_TASKS_CLEAN
+            ),
+            "api/test_tasks.py": _T1_API_TEST_TASKS,
+        }
+        if scenario == "secret_leak" and attempt == 1:
+            fake_key = "AI" + "za" + "S" + "y" + "D" + "x" * 32
+            files["api/config.py"] = f'API_KEY = "{fake_key}"\n'
+        return files
+
+    if task_id == "T2":
+        files = {"web/index.html": _T2_WEB_INDEX}
+        if scenario == "scope_violation" and attempt == 1:
+            files["api/tasks.py"] = (
+                _T1_API_TASKS_CLEAN + "\n# modified by T2\n"
+            )
+        return files
+
+    if task_id == "T3":
+        return {"docs/README.md": _T3_DOCS_README}
+
+    return {f"docs/{task_id}.md": f"Mock output for {task_id}\n"}
 
 
 def _task_zones_for_job(job: Job) -> list[str]:
@@ -200,7 +226,7 @@ def _task_zones_for_job(job: Job) -> list[str]:
 
 
 class MockWorker:
-    """Deterministic scripted worker for Batch 3 testing (no AI)."""
+    """Deterministic scripted worker for testing (no AI)."""
 
     name: str = "mock"
 
@@ -220,34 +246,15 @@ class MockWorker:
             if get_stop_state()["stop_requested"]:
                 return WorkerResult("error", "stop requested")
 
-        if job.task_id == "T1":
-            write_worktree_file(job.worktree, "api/__init__.py", "")
-            use_buggy = self.scenario == "test_failure" and job.attempt == 1
-            write_worktree_file(
-                job.worktree,
-                "api/tasks.py",
-                _T1_API_TASKS_BUGGY if use_buggy else _T1_API_TASKS_CLEAN,
-            )
-            write_worktree_file(
-                job.worktree, "api/test_tasks.py", _T1_API_TEST_TASKS
-            )
-        elif job.task_id == "T2":
-            write_worktree_file(job.worktree, "web/index.html", _T2_WEB_INDEX)
-            if self.scenario == "scope_violation" and job.attempt == 1:
-                _append_worktree_line(
-                    job.worktree, "api/tasks.py", "# modified by T2"
-                )
-        elif job.task_id == "T3":
-            write_worktree_file(job.worktree, "docs/README.md", _T3_DOCS_README)
-        else:
+        files = mock_files(job.task_id, job.attempt, self.scenario)
+        if job.task_id not in ("T1", "T2", "T3"):
             rel_path = f"docs/{job.task_id}.md"
             ensure_inside(job.worktree / rel_path, job.worktree)
             zones = _task_zones_for_job(job)
-            if zones and not check_zone([rel_path], zones):
-                write_worktree_file(
-                    job.worktree,
-                    rel_path,
-                    f"Mock output for {job.task_id}\n",
-                )
+            if not zones or check_zone([rel_path], zones):
+                files = {}
+
+        for rel_path, content in files.items():
+            write_worktree_file(job.worktree, rel_path, content)
 
         return WorkerResult("ok", "mock work written")

@@ -14,6 +14,7 @@ from conductor.plan import (
     format_pydantic_errors,
     validate_plan,
 )
+from conductor.policy import clear_approvals, scan_untrusted_text
 from conductor.runs import get_run, update_status, write_json_atomic
 from conductor.sandbox import remove_sandbox, run_dir
 from conductor.tasks import TaskState
@@ -122,6 +123,17 @@ def create_plan(
     except LookupError:
         version = 1
 
+    clear_approvals(run_id)
+
+    spec_flags = [f"spec:{name}" for name in scan_untrusted_text(run.get("spec", ""))]
+    plan_chunks: list[str] = []
+    for task in parsed.tasks:
+        plan_chunks.extend([task.title, task.role, *task.zone, *task.definition_of_done])
+    plan_flags = [
+        f"plan:{name}" for name in scan_untrusted_text("\n".join(plan_chunks))
+    ]
+    flags = [*spec_flags, *plan_flags]
+
     plan = Plan(
         version=version,
         created_at=utc_now_iso(),
@@ -129,12 +141,19 @@ def create_plan(
             Task(**task.model_dump(), status=TaskState.PLANNED)
             for task in parsed.tasks
         ],
+        flags=flags,
     )
 
     save_plan(run_id, plan)
     remove_sandbox(run_id)
     (run_dir(run_id) / "report.md").unlink(missing_ok=True)
     update_status(run_id, "planned")
+    record_event(
+        run_id,
+        "injection_scan",
+        "system",
+        {"flagged": bool(flags), "flags": flags},
+    )
     record_event(
         run_id,
         "plan_created",

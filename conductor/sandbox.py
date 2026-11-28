@@ -12,8 +12,17 @@ from conductor.contracts import render_contract
 from conductor.events import record_event
 from conductor.gitops import ensure_inside, git
 from conductor.plan import Plan
-from conductor.runs import write_json_atomic
+from conductor.policy import PolicyViolation, is_approved
+from conductor.runs import get_run, write_json_atomic
 from conductor.trace import validate_run_id
+
+
+class AlreadyReleased(Exception):
+    """Raised when main already points to the integration branch head."""
+
+
+class ReleaseFailed(Exception):
+    """Raised when fast-forwarding main to integration fails."""
 
 
 def run_dir(run_id: str) -> Path:
@@ -110,7 +119,7 @@ async def ensure_sandbox(run_id: str, plan: Plan) -> None:
         await _git_checked(run_id, ["config", key, val], cwd=repo)
 
     (repo / ".gitignore").write_bytes(
-        b"__pycache__/\n.pytest_cache/\n*.pyc\n"
+        b"__pycache__/\n.pytest_cache/\n*.pyc\n.hub/runtime/\n"
     )
     (repo / "pytest.ini").write_bytes(b"[pytest]\ntestpaths = api\n")
 
@@ -200,3 +209,40 @@ async def restore_integration(run_id: str) -> None:
     good_sha = get_good_sha(run_id)
     await git(run_id, ["merge", "--abort"], cwd=integ_wt)
     await _git_checked(run_id, ["reset", "--hard", good_sha], cwd=integ_wt)
+
+
+async def release_to_main(run_id: str) -> str:
+    """Fast-forward main to integration after completion and release approval."""
+    from conductor.planner import get_plan
+
+    repo = repo_dir(run_id)
+    sb_path = sandbox_json_path(run_id)
+    if not (repo / ".git").exists() or not sb_path.is_file():
+        raise LookupError("Sandbox does not exist")
+
+    run = get_run(run_id)
+    if run.get("status") != "completed":
+        raise PolicyViolation("release_approval", "Run is not completed")
+
+    plan = get_plan(run_id)
+    if not is_approved(run_id, "release", plan.version):
+        raise PolicyViolation("release_approval", "Release not approved")
+
+    main_sha = await _git_checked(run_id, ["rev-parse", "main"], cwd=repo)
+    integ_sha = await _git_checked(run_id, ["rev-parse", "integration"], cwd=repo)
+    if main_sha == integ_sha:
+        raise AlreadyReleased("Already released")
+
+    res = await git(
+        run_id,
+        ["merge", "--ff-only", "integration"],
+        cwd=repo,
+        allow_main_update=True,
+    )
+    if res.timed_out or res.returncode != 0:
+        raise ReleaseFailed(res.output[:200] or "git merge --ff-only failed")
+
+    new_main_sha = await _git_checked(run_id, ["rev-parse", "main"], cwd=repo)
+    short_sha = new_main_sha[:8]
+    record_event(run_id, "release_done", "user", {"commit": short_sha})
+    return short_sha

@@ -7,15 +7,15 @@ REDACTED = "[REDACTED]"
 
 _SENSITIVE_KEY_PARTS = ("key", "token", "secret", "password", "authorization")
 
-_SECRET_PATTERN = re.compile(
-    r"AIza[0-9A-Za-z_\-]{35}"
-    r"|sk-[A-Za-z0-9_\-]{20,}"
-    r"|gsk_[A-Za-z0-9]{20,}"
-    r"|ghp_[A-Za-z0-9]{30,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|crsr_[A-Za-z0-9]{20,}"
-    r"|Bearer\s+[A-Za-z0-9._\-]{20,}"
-)
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_\-]{35}")),
+    ("openai_style_key", re.compile(r"sk-[A-Za-z0-9_\-]{20,}")),
+    ("groq_key", re.compile(r"gsk_[A-Za-z0-9]{20,}")),
+    ("github_token", re.compile(r"ghp_[A-Za-z0-9]{30,}")),
+    ("github_pat", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+    ("cursor_key", re.compile(r"crsr_[A-Za-z0-9]{20,}")),
+    ("bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}")),
+]
 
 
 def _is_sensitive_key(key: Any) -> bool:
@@ -24,7 +24,10 @@ def _is_sensitive_key(key: Any) -> bool:
 
 
 def _redact_string(value: str) -> str:
-    return _SECRET_PATTERN.sub(REDACTED, value)
+    result = value
+    for _name, pattern in SECRET_PATTERNS:
+        result = pattern.sub(REDACTED, result)
+    return result
 
 
 def redact(obj: Any) -> Any:

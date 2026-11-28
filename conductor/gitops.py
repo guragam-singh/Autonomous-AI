@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import conductor.policy as policy
 from conductor.config import GIT_TIMEOUT_SECONDS, get_runs_dir
+from conductor.events import record_event
+from conductor.policy import PolicyViolation
 from conductor.proc import CommandResult, run_command, safe_env
 from conductor.trace import validate_run_id
-
-_DISALLOWED_SUBCOMMANDS = {"push", "pull", "fetch", "remote", "clone"}
 
 
 def ensure_inside(path: Path, root: Path) -> Path:
@@ -23,19 +24,36 @@ async def git(
     args: list[str],
     cwd: Path,
     timeout: float = GIT_TIMEOUT_SECONDS,
+    allow_main_update: bool = False,
 ) -> CommandResult:
-    """Run git inside a run's sandbox directory, blocking network/remote commands."""
+    """Run git inside a run's sandbox directory, enforcing git policy."""
     validate_run_id(run_id)
     run_root = get_runs_dir() / run_id
-    ensure_inside(cwd, run_root)
+    resolved_cwd = ensure_inside(cwd, run_root)
 
-    if not args or args[0] in _DISALLOWED_SUBCOMMANDS:
-        cmd_name = args[0] if args else "<empty>"
-        raise ValueError(f"Disallowed git subcommand: {cmd_name}")
+    repo_root = (run_root / "repo").resolve()
+    role = "root" if resolved_cwd == repo_root else "worktree"
+    sandbox_ready = (run_root / "sandbox.json").is_file()
+
+    try:
+        policy.check_git(
+            args,
+            role=role,
+            sandbox_ready=sandbox_ready,
+            allow_main_update=allow_main_update,
+        )
+    except PolicyViolation as exc:
+        record_event(
+            run_id,
+            "policy_violation",
+            "system",
+            {"rule": exc.rule, "detail": str(exc)[:200]},
+        )
+        raise
 
     return await run_command(
         ["git", "-c", "core.quotepath=off", *args],
-        cwd=cwd,
+        cwd=resolved_cwd,
         timeout=timeout,
         env=safe_env(),
     )

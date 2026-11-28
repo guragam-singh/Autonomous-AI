@@ -1,20 +1,24 @@
-"""Sequential execution engine for Batch 3.
-
-The worker is pluggable via WorkerAdapter (MockWorker only in this batch).
-"""
+"""Sequential execution engine with policy enforcement (Batch 4)."""
 
 from __future__ import annotations
 
 import asyncio
 
 import conductor.config as config
-from conductor.checks import changed_files, check_zone, run_tests, symlinks
+import conductor.policy as policy
+from conductor.checks import (
+    changed_files,
+    check_zone,
+    current_branch,
+    run_tests,
+    symlinks,
+)
 from conductor.events import record_event
 from conductor.gitops import git
 from conductor.plan import Plan, Task
 from conductor.planner import get_plan, save_plan
 from conductor.report import write_report
-from conductor.runs import update_status
+from conductor.runs import get_run, update_status
 from conductor.sandbox import (
     ensure_sandbox,
     ensure_task_worktree,
@@ -64,6 +68,7 @@ async def _cancel_execution(
     active_task: Task | None,
     reason: str,
     actor: str,
+    mid_attempt: bool,
 ) -> None:
     if (
         plan is not None
@@ -82,7 +87,8 @@ async def _cancel_execution(
                 )
 
         old = transition(active_task, TaskState.PLANNED, "interrupted")
-        active_task.attempts = max(0, active_task.attempts - 1)
+        if mid_attempt:
+            active_task.attempts = max(0, active_task.attempts - 1)
         save_plan(run_id, plan)
         record_event(
             run_id,
@@ -110,15 +116,29 @@ async def execute_plan(
     scenario: str,
 ) -> None:
     """Execute a run's plan sequentially using isolated task worktrees."""
+    plan = get_plan(run_id)
+    run = get_run(run_id)
+
+    if not policy.is_approved(run_id, "plan", plan.version):
+        record_event(
+            run_id,
+            "policy_violation",
+            "system",
+            {"rule": "plan_approval", "detail": "plan not approved"},
+        )
+        return
+
     current_asyncio_task = asyncio.current_task()
     if current_asyncio_task is not None:
         register_task(run_id, current_asyncio_task)
 
-    plan: Plan | None = None
+    budget = policy.Budget(
+        config.get_max_run_attempts(),
+        config.get_max_run_seconds(),
+    )
     active_task: Task | None = None
 
     try:
-        plan = get_plan(run_id)
         update_status(run_id, "running")
         record_event(
             run_id,
@@ -136,7 +156,12 @@ async def execute_plan(
         while True:
             if get_stop_state()["stop_requested"]:
                 await _cancel_execution(
-                    run_id, plan, active_task, "stop requested", "user"
+                    run_id,
+                    plan,
+                    active_task,
+                    "stop requested",
+                    "user",
+                    mid_attempt=False,
                 )
                 return
 
@@ -187,7 +212,30 @@ async def execute_plan(
             for attempt_num in range(1, max_attempts + 1):
                 if get_stop_state()["stop_requested"]:
                     await _cancel_execution(
-                        run_id, plan, active_task, "stop requested", "user"
+                        run_id,
+                        plan,
+                        active_task,
+                        "stop requested",
+                        "user",
+                        mid_attempt=False,
+                    )
+                    return
+
+                budget_exceeded = budget.check()
+                if budget_exceeded is not None:
+                    record_event(
+                        run_id,
+                        "budget_exceeded",
+                        "system",
+                        {"budget": budget_exceeded, **budget.snapshot()},
+                    )
+                    await _cancel_execution(
+                        run_id,
+                        plan,
+                        active_task,
+                        f"budget exceeded: {budget_exceeded}",
+                        "system",
+                        mid_attempt=False,
                     )
                     return
 
@@ -209,6 +257,7 @@ async def execute_plan(
                     task.attempts += 1
                     save_plan(run_id, plan)
 
+                budget.record_attempt()
                 record_event(
                     run_id,
                     "task_attempt_started",
@@ -217,7 +266,11 @@ async def execute_plan(
                 )
 
                 wt = await ensure_task_worktree(run_id, task.id)
+                start_sha_res = await git(run_id, ["rev-parse", "HEAD"], cwd=wt)
+                start_sha = start_sha_res.stdout.strip()
+
                 contract_path = wt / ".hub" / "contracts" / f"{task.id}.md"
+                worker_timeout = config.get_worker_timeout()
                 job = Job(
                     run_id=run_id,
                     task_id=task.id,
@@ -226,13 +279,14 @@ async def execute_plan(
                     contract_path=contract_path,
                     attempt=attempt_num,
                     failure=failure or None,
-                    timeout=float(config.WORKER_TIMEOUT_SECONDS),
+                    timeout=worker_timeout,
+                    spec=str(run.get("spec", ""))[: config.PROMPT_SPEC_CHARS],
                 )
 
                 try:
                     w_result = await asyncio.wait_for(
                         worker.run(job),
-                        timeout=float(config.WORKER_TIMEOUT_SECONDS),
+                        timeout=worker_timeout + 30.0,
                     )
                 except asyncio.TimeoutError:
                     w_result = WorkerResult("timeout", "worker timed out")
@@ -246,12 +300,47 @@ async def execute_plan(
                         "attempt": attempt_num,
                         "status": w_result.status,
                         "message": w_result.message,
+                        "output_tail": w_result.output_tail,
+                        "log": w_result.log,
                     },
                 )
+                record_event(
+                    run_id,
+                    "budget_status",
+                    "system",
+                    budget.snapshot(),
+                )
+
+                if w_result.status == "rate_limited":
+                    record_event(
+                        run_id,
+                        "worker_rate_limited",
+                        "system",
+                        {
+                            "worker": worker.name,
+                            "task_id": task.id,
+                            "attempt": attempt_num,
+                            "hint": w_result.message[:200],
+                        },
+                    )
+                    await _cancel_execution(
+                        run_id,
+                        plan,
+                        active_task,
+                        f"worker rate limited: {worker.name}",
+                        "system",
+                        mid_attempt=True,
+                    )
+                    return
 
                 if get_stop_state()["stop_requested"]:
                     await _cancel_execution(
-                        run_id, plan, active_task, "stop requested", "user"
+                        run_id,
+                        plan,
+                        active_task,
+                        "stop requested",
+                        "user",
+                        mid_attempt=True,
                     )
                     return
 
@@ -259,22 +348,49 @@ async def execute_plan(
                     failure = w_result.message
                     continue
 
+                branch = await current_branch(run_id, wt)
+                expected_branch = f"agent/{task.id}"
+                base_sha = get_base_sha(run_id, task.id)
+                if branch != expected_branch:
+                    await git(
+                        run_id,
+                        ["checkout", "--force", expected_branch],
+                        cwd=wt,
+                    )
+                    await git(run_id, ["reset", "--hard", base_sha], cwd=wt)
+                    await git(run_id, ["clean", "-fd"], cwd=wt)
+                    record_event(
+                        run_id,
+                        "zone_check",
+                        "system",
+                        {
+                            "task_id": task.id,
+                            "attempt": attempt_num,
+                            "ok": False,
+                            "files_changed": 0,
+                            "violations": [f"branch changed: {branch[:100]}"],
+                        },
+                    )
+                    failure = "worker switched branches"
+                    continue
+
                 await git(run_id, ["add", "-A"], cwd=wt)
                 st_res = await git(run_id, ["status", "--porcelain"], cwd=wt)
-                if not st_res.stdout.strip():
+                if st_res.stdout.strip():
+                    commit_res = await git(
+                        run_id,
+                        ["commit", "-m", f"{task.id} attempt {attempt_num}"],
+                        cwd=wt,
+                    )
+                    if commit_res.returncode != 0:
+                        failure = f"git commit failed: {commit_res.output[:200]}"
+                        continue
+
+                now_head_res = await git(run_id, ["rev-parse", "HEAD"], cwd=wt)
+                if now_head_res.stdout.strip() == start_sha:
                     failure = "worker produced no changes"
                     continue
 
-                commit_res = await git(
-                    run_id,
-                    ["commit", "-m", f"{task.id} attempt {attempt_num}"],
-                    cwd=wt,
-                )
-                if commit_res.returncode != 0:
-                    failure = f"git commit failed: {commit_res.output[:200]}"
-                    continue
-
-                base_sha = get_base_sha(run_id, task.id)
                 files = await changed_files(run_id, wt, base_sha)
                 sym_paths = await symlinks(run_id, wt)
                 violations = check_zone(files, task.zone) + [
@@ -304,12 +420,44 @@ async def execute_plan(
                     )[: config.FAILURE_CONTEXT_CHARS]
                     continue
 
+                findings = await policy.scan_task_diff(run_id, wt, base_sha)
+                record_event(
+                    run_id,
+                    "secret_scan",
+                    "system",
+                    {
+                        "task_id": task.id,
+                        "attempt": attempt_num,
+                        "ok": len(findings) == 0,
+                        "findings": [
+                            {"path": f.path, "line": f.line, "rule": f.rule}
+                            for f in findings[:10]
+                        ],
+                    },
+                )
+                if findings:
+                    await git(run_id, ["reset", "--hard", base_sha], cwd=wt)
+                    await git(run_id, ["clean", "-fd"], cwd=wt)
+                    finding_items = [
+                        f"{f.path}:{f.line} ({f.rule})" for f in findings
+                    ]
+                    failure = (
+                        "secret-like content found (values hidden): "
+                        + ", ".join(finding_items)
+                    )[: config.FAILURE_CONTEXT_CHARS]
+                    continue
+
                 _record_transition(
                     run_id, plan, task, TaskState.REVIEW, "ready to merge"
                 )
                 if get_stop_state()["stop_requested"]:
                     await _cancel_execution(
-                        run_id, plan, active_task, "stop requested", "user"
+                        run_id,
+                        plan,
+                        active_task,
+                        "stop requested",
+                        "user",
+                        mid_attempt=True,
                     )
                     return
 
@@ -418,9 +566,24 @@ async def execute_plan(
                 await write_report(run_id)
                 return
 
+    except policy.PolicyViolation as exc:
+        record_event(
+            run_id,
+            "execution_failed",
+            "system",
+            {"reason": f"policy violation: {exc.rule}"},
+        )
+        update_status(run_id, "failed")
+        await write_report(run_id)
+        return
     except asyncio.CancelledError:
         await _cancel_execution(
-            run_id, plan, active_task, "task cancelled", "system"
+            run_id,
+            plan,
+            active_task,
+            "task cancelled",
+            "system",
+            mid_attempt=True,
         )
         raise
     finally:

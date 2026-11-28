@@ -69,6 +69,20 @@ async def symlinks(run_id: str, worktree: Path) -> list[str]:
     return found
 
 
+async def current_branch(run_id: str, worktree: Path) -> str:
+    """Return the checked-out branch name in a worktree."""
+    res = await git(
+        run_id,
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=worktree,
+    )
+    if res.timed_out or res.returncode != 0:
+        raise RuntimeError(
+            f"git rev-parse failed ({res.returncode}): {res.output.strip()}"
+        )
+    return res.stdout.strip()
+
+
 @dataclass
 class TestResult:
     passed: bool

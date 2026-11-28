@@ -63,6 +63,7 @@ class Plan(BaseModel):
     version: int
     created_at: str
     tasks: list[Task]
+    flags: list[str] = Field(default_factory=list)
 
 
 def format_pydantic_errors(exc: ValidationError, raw_data: Any) -> list[str]:

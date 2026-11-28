@@ -13,12 +13,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from conductor import __version__
+from conductor.adapters import AGENT_SPECS, detect_agents, get_worker
 from conductor.engine import execute_plan
 from conductor.events import record_event, subscribe, unsubscribe
 from conductor.planner import PlanRejected, RunBusy, create_plan, get_plan, save_plan
+from conductor.policy import PolicyViolation, grant_approval, is_approved
 from conductor.report import get_report
 from conductor.runs import create_run, get_run, list_runs, update_status
-from conductor.sandbox import repo_dir, restore_integration, sandbox_json_path
+from conductor.sandbox import (
+    AlreadyReleased,
+    ReleaseFailed,
+    release_to_main,
+    repo_dir,
+    restore_integration,
+    sandbox_json_path,
+)
 from conductor.stop import (
     cancel_all,
     clear_stop,
@@ -30,7 +39,6 @@ from conductor.stop import (
 )
 from conductor.tasks import TaskState, transition
 from conductor.trace import read_records, verify_trace
-from conductor.workers import MockWorker
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -64,7 +72,22 @@ class StopRequest(BaseModel):
 class ExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    scenario: Literal["clean", "test_failure", "scope_violation"] = "clean"
+    scenario: Literal["clean", "test_failure", "scope_violation", "secret_leak"] = "clean"
+    worker: str = "mock"
+    auto_approve: bool = False
+
+    @field_validator("worker")
+    @classmethod
+    def validate_worker(cls, value: str) -> str:
+        if value != "mock" and value not in AGENT_SPECS:
+            raise ValueError(f"Unknown worker: {value!r}")
+        return value
+
+
+class ApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gate: Literal["plan", "release"]
 
 
 @asynccontextmanager
@@ -147,6 +170,11 @@ def health() -> dict[str, str]:
 @app.get("/api/status")
 def api_status() -> dict[str, Any]:
     return get_stop_state()
+
+
+@app.get("/api/agents")
+async def api_agents() -> list[dict[str, Any]]:
+    return await detect_agents()
 
 
 @app.post("/api/runs", status_code=status.HTTP_201_CREATED)
@@ -247,9 +275,27 @@ def api_get_plan(run_id: str) -> dict[str, Any]:
 @app.post("/api/runs/{run_id}/execute", status_code=status.HTTP_202_ACCEPTED)
 async def api_execute_plan(
     run_id: str,
-    body: ExecuteRequest | None = Body(default=None),
+    body: dict[str, Any] | None = Body(default=None),
 ) -> dict[str, Any]:
     run = _get_run_or_404(run_id)
+
+    try:
+        parsed = ExecuteRequest.model_validate(body if body is not None else {})
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    worker_name = parsed.worker
+    scenario = parsed.scenario
+    auto_approve = parsed.auto_approve
+
+    if worker_name != "mock" and scenario != "clean":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="scenario only applies to the mock worker",
+        )
 
     if shutil.which("git") is None:
         raise HTTPException(
@@ -270,7 +316,7 @@ async def api_execute_plan(
         )
 
     try:
-        get_plan(run_id)
+        plan = get_plan(run_id)
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -289,14 +335,112 @@ async def api_execute_plan(
             detail="Execution failed; create a new plan",
         )
 
-    scenario = body.scenario if body is not None else "clean"
+    if worker_name != "mock":
+        spec = AGENT_SPECS[worker_name]
+        if shutil.which(spec.executable) is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{worker_name} CLI not found on PATH",
+            )
+
+    if not is_approved(run_id, "plan", plan.version):
+        if auto_approve and plan.flags:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Auto-approve refused: the spec or plan was flagged by "
+                    "the injection scan; approve manually"
+                ),
+            )
+        if auto_approve:
+            grant_approval(run_id, "plan", plan.version, "policy")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Plan not approved",
+            )
+
     task = asyncio.create_task(
-        execute_plan(run_id, MockWorker(scenario), scenario)
+        execute_plan(run_id, get_worker(worker_name, scenario), scenario)
     )
     register_task(run_id, task)
     # Yield once so the task enters its try/except block before any immediate stop.
     await asyncio.sleep(0)
-    return {"started": True, "scenario": scenario}
+    return {"started": True, "worker": worker_name, "scenario": scenario}
+
+
+@app.post("/api/runs/{run_id}/approve")
+def api_approve(
+    run_id: str,
+    payload: ApproveRequest,
+) -> dict[str, Any]:
+    run = _get_run_or_404(run_id)
+    try:
+        plan = get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Nothing to approve"
+                if payload.gate == "plan"
+                else "Run is not completed"
+            ),
+        ) from exc
+
+    if payload.gate == "plan":
+        if run.get("status") not in ("planned", "stopped"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Nothing to approve",
+            )
+    else:
+        if run.get("status") != "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Run is not completed",
+            )
+
+    grant_approval(run_id, payload.gate, plan.version, "user")
+    return {
+        "approved": True,
+        "gate": payload.gate,
+        "version": plan.version,
+    }
+
+
+@app.post("/api/runs/{run_id}/release")
+async def api_release(run_id: str) -> dict[str, Any]:
+    run = _get_run_or_404(run_id)
+    if run.get("status") != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run is not completed",
+        )
+    if shutil.which("git") is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Git is not installed or not on PATH",
+        )
+    try:
+        short_sha = await release_to_main(run_id)
+    except PolicyViolation as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Release not approved"
+            if exc.rule == "release_approval"
+            else str(exc),
+        ) from exc
+    except AlreadyReleased as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Already released",
+        ) from exc
+    except (ReleaseFailed, LookupError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    return {"released": True, "commit": short_sha}
 
 
 @app.get("/api/runs/{run_id}/report")

@@ -37,3 +37,23 @@ pytest -q
 git -C data/runs/<run_id>/repo log --oneline -n 20 integration
 git -C data/runs/<run_id>/repo ls-tree -r --name-only integration
 ```
+
+## Batch 4: real agents and policy engine
+
+- **Configured agent CLIs (`AGENT_SPECS` in `conductor/adapters.py`)**:
+  - `codex` -> `codex exec --sandbox workspace-write` (prompt appended last)
+  - `cursor` -> `agent -p --force` (`CURSOR_API_KEY` allowed in env; prompt appended last)
+  - `antigravity` -> `agy -p` (prompt appended last)
+- **Sandbox note**: Cursor with `--force` and Antigravity headless are less strictly confined than Codex's `--sandbox workspace-write`. Conductor mitigates this by isolating each task inside its own git worktree and enforcing after-the-fact branch, zone, symlink, and secret-scan checks before anything can merge into `integration`.
+- **CLI agent checks**:
+  - `conductor agents` prints availability and version for each configured CLI.
+  - `conductor agent-test <name>` runs a live smoke test inside `data/agent-tests/` (note: this invokes the real CLI and uses a few real requests).
+- **Dashboard & worker controls**:
+  - Select **Mock (no AI)** or an available agent CLI from the **Worker** dropdown (the **Scenario** selector applies only to `mock`).
+  - Raw agent output logs are redacted, capped, and saved under `data/runs/<run_id>/logs/`.
+- **Policy rules enforced in code**:
+  - **Protected `main`**: `main` cannot be modified during execution; only an explicit user-approved `release` fast-forwards `main` to `integration`.
+  - **Secret scan**: added diff lines and sensitive filenames (`.env`, `.pem`, private keys) are blocked before merge without storing secret values.
+  - **Injection scan**: specs and plans are scanned for prompt-injection patterns and flagged on the plan.
+  - **Budgets**: controlled by `CONDUCTOR_MAX_RUN_ATTEMPTS` (default `12`) and `CONDUCTOR_MAX_RUN_SECONDS` (default `3600.0`), plus `CONDUCTOR_WORKER_TIMEOUT` (default `600.0`).
+  - **Approvals & auto-approve**: plans require approval before execution (**Approve plan**, or **Auto-approve (unattended)** when unflagged; auto-approve is refused if injection flags are present), and **Release to main** requires confirmation and release approval.

@@ -20,13 +20,22 @@
   const detailStatus = document.getElementById("detail-status");
   const detailSpec = document.getElementById("detail-spec");
   const createPlanBtn = document.getElementById("create-plan-btn");
-  const executeBtn = document.getElementById("execute-btn");
+  const approvePlanBtn = document.getElementById("approve-plan-btn");
+  const approvalStatusEl = document.getElementById("approval-status");
+  const workerSelect = document.getElementById("worker-select");
   const scenarioSelect = document.getElementById("scenario-select");
+  const autoApproveCheckbox = document.getElementById("auto-approve-checkbox");
+  const executeBtn = document.getElementById("execute-btn");
+  const releaseBtn = document.getElementById("release-btn");
+  const releaseStatusEl = document.getElementById("release-status");
   const verifyBtn = document.getElementById("verify-btn");
   const verifyResult = document.getElementById("verify-result");
+  const workerNote = document.getElementById("worker-note");
   const actionError = document.getElementById("action-error");
 
   const planVersion = document.getElementById("plan-version");
+  const planFlagsEl = document.getElementById("plan-flags");
+  const budgetLineEl = document.getElementById("budget-line");
   const planEmpty = document.getElementById("plan-empty");
   const planTableWrap = document.getElementById("plan-table-wrap");
   const planTbody = document.getElementById("plan-tbody");
@@ -40,6 +49,9 @@
   let stopActive = false;
   let selectedRunId = null;
   let selectedRun = null;
+  let currentPlan = null;
+  let approvedPlanVersion = null;
+  let releasedCommit = null;
   let eventSource = null;
   let seenSeqs = new Set();
 
@@ -52,6 +64,12 @@
     "merge_",
     "tests_",
     "report_",
+    "approval_",
+    "secret_",
+    "budget_",
+    "worker_",
+    "release_",
+    "injection_",
   ];
 
   function showError(el, message) {
@@ -67,6 +85,25 @@
   function clearReportPanel() {
     reportBody.textContent = "";
     reportBody.classList.add("hidden");
+  }
+
+  function formatMMSS(totalSeconds) {
+    const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+    const ss = String(secs % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  }
+
+  function renderBudget(snapshot) {
+    if (!snapshot) {
+      budgetLineEl.textContent = "Budget: n/a";
+      return;
+    }
+    const usedA = snapshot.attempts_used ?? 0;
+    const maxA = snapshot.attempts_max ?? 0;
+    const usedT = formatMMSS(snapshot.seconds_used ?? 0);
+    const maxT = formatMMSS(snapshot.seconds_max ?? 0);
+    budgetLineEl.textContent = `Budget: attempts ${usedA}/${maxA} - time ${usedT}/${maxT}`;
   }
 
   function extractErrorMessage(payload, fallback) {
@@ -120,13 +157,30 @@
     el.className = `badge badge-${status}`;
   }
 
+  function updateWorkerControls() {
+    const isMock = workerSelect.value === "mock";
+    scenarioSelect.disabled = !isMock;
+    if (isMock) {
+      workerNote.textContent = "Worker: mock (no AI)";
+    } else {
+      const selectedOption = workerSelect.options[workerSelect.selectedIndex];
+      const label = selectedOption ? selectedOption.textContent : workerSelect.value;
+      workerNote.textContent = `Worker: ${label}`;
+    }
+  }
+
   function updateActionButtonsState() {
     if (!selectedRun) {
       createPlanBtn.disabled = true;
+      approvePlanBtn.disabled = true;
       executeBtn.disabled = true;
+      releaseBtn.disabled = true;
       showReportBtn.disabled = true;
+      approvalStatusEl.textContent = "";
+      releaseStatusEl.textContent = "";
       return;
     }
+
     const canPlan =
       selectedRun.status === "created" ||
       selectedRun.status === "planned" ||
@@ -140,8 +194,38 @@
       selectedRun.status === "completed" ||
       selectedRun.status === "failed";
 
+    const hasPlan = Boolean(currentPlan);
+    const planApprovedForVersion =
+      hasPlan && approvedPlanVersion === currentPlan.version;
+    const canApprovePlan =
+      hasPlan &&
+      (selectedRun.status === "planned" || selectedRun.status === "stopped") &&
+      !planApprovedForVersion;
+
+    if (!hasPlan) {
+      approvalStatusEl.textContent = "";
+      approvalStatusEl.className = "approval-status muted-text";
+    } else if (planApprovedForVersion) {
+      approvalStatusEl.textContent = `Plan approved (v${currentPlan.version})`;
+      approvalStatusEl.className = "approval-status approval-ok";
+    } else {
+      approvalStatusEl.textContent = "Plan not approved";
+      approvalStatusEl.className = "approval-status muted-text";
+    }
+
+    const canRelease = selectedRun.status === "completed" && !releasedCommit;
+    if (releasedCommit) {
+      releaseStatusEl.textContent = `Released to main (${releasedCommit})`;
+      releaseStatusEl.className = "release-status release-ok";
+    } else {
+      releaseStatusEl.textContent = "";
+      releaseStatusEl.className = "release-status";
+    }
+
     createPlanBtn.disabled = stopActive || !canPlan;
+    approvePlanBtn.disabled = !canApprovePlan;
     executeBtn.disabled = stopActive || !canExecute;
+    releaseBtn.disabled = !canRelease;
     showReportBtn.disabled = !canReport;
   }
 
@@ -170,6 +254,43 @@
       updateGlobalStatusUI(data);
     } catch (_err) {
       // Ignore transient polling failures
+    }
+  }
+
+  async function refreshAgentsDropdown() {
+    const prevValue = workerSelect.value || "mock";
+    try {
+      const resp = await fetch("/api/agents");
+      if (!resp.ok) {
+        return;
+      }
+      const agents = await resp.json();
+      workerSelect.replaceChildren();
+
+      const mockOpt = document.createElement("option");
+      mockOpt.value = "mock";
+      mockOpt.textContent = "Mock (no AI)";
+      workerSelect.appendChild(mockOpt);
+
+      for (const agent of agents) {
+        const opt = document.createElement("option");
+        opt.value = agent.name;
+        if (agent.found) {
+          opt.textContent = `${agent.name} (${agent.version || "unknown"})`;
+        } else {
+          opt.textContent = `${agent.name} (not found)`;
+          opt.disabled = true;
+        }
+        workerSelect.appendChild(opt);
+      }
+
+      const matching = Array.from(workerSelect.options).find(
+        (opt) => opt.value === prevValue && !opt.disabled
+      );
+      workerSelect.value = matching ? prevValue : "mock";
+      updateWorkerControls();
+    } catch (_err) {
+      // Ignore transient failures
     }
   }
 
@@ -241,15 +362,23 @@
   }
 
   function renderPlan(plan) {
+    currentPlan = plan || null;
     planTbody.replaceChildren();
     if (!plan) {
       planVersion.textContent = "";
+      showError(planFlagsEl, "");
       planTableWrap.classList.add("hidden");
       planEmpty.classList.remove("hidden");
+      updateActionButtonsState();
       return;
     }
 
     planVersion.textContent = `Version ${plan.version}`;
+    if (Array.isArray(plan.flags) && plan.flags.length > 0) {
+      showError(planFlagsEl, `Injection scan flagged: ${plan.flags.join(", ")}`);
+    } else {
+      showError(planFlagsEl, "");
+    }
     planEmpty.classList.add("hidden");
     planTableWrap.classList.remove("hidden");
 
@@ -295,6 +424,8 @@
       tr.appendChild(attemptsTd);
       planTbody.appendChild(tr);
     }
+
+    updateActionButtonsState();
   }
 
   async function refreshPlan(runId) {
@@ -374,6 +505,26 @@
     }
   }
 
+  function handleStreamStateEvents(record) {
+    const eventType = String(record.type ?? "");
+    const data = record.data || {};
+
+    if (eventType === "plan_created") {
+      approvedPlanVersion = null;
+      releasedCommit = null;
+      renderBudget(null);
+      updateActionButtonsState();
+    } else if (eventType === "approval_granted" && data.gate === "plan") {
+      approvedPlanVersion = data.version ?? null;
+      updateActionButtonsState();
+    } else if (eventType === "budget_status") {
+      renderBudget(data);
+    } else if (eventType === "release_done") {
+      releasedCommit = data.commit || "released";
+      updateActionButtonsState();
+    }
+  }
+
   function connectEventStream(runId) {
     if (eventSource) {
       eventSource.close();
@@ -399,6 +550,8 @@
       try {
         const record = JSON.parse(evt.data);
         appendEventRow(record);
+        handleStreamStateEvents(record);
+
         const eventType = String(record.type ?? "");
         const shouldRefreshPlan = REFRESH_EVENT_PREFIXES.some((prefix) =>
           eventType.startsWith(prefix)
@@ -440,6 +593,10 @@
 
   async function selectRun(runId) {
     selectedRunId = runId;
+    approvedPlanVersion = null;
+    releasedCommit = null;
+    currentPlan = null;
+    renderBudget(null);
     verifyResult.textContent = "";
     verifyResult.className = "verify-result";
     showError(actionError, "");
@@ -452,9 +609,14 @@
       refreshRunDetail(runId),
       refreshPlan(runId),
       refreshRunsList(),
+      refreshAgentsDropdown(),
     ]);
     connectEventStream(runId);
   }
+
+  workerSelect.addEventListener("change", () => {
+    updateWorkerControls();
+  });
 
   newRunForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
@@ -488,6 +650,9 @@
     }
     showError(actionError, "");
     clearReportPanel();
+    approvedPlanVersion = null;
+    releasedCommit = null;
+    renderBudget(null);
     try {
       const resp = await fetch(
         `/api/runs/${encodeURIComponent(selectedRunId)}/plan`,
@@ -508,6 +673,34 @@
     }
   });
 
+  approvePlanBtn.addEventListener("click", async () => {
+    if (!selectedRunId) {
+      return;
+    }
+    showError(actionError, "");
+    try {
+      const resp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/approve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ gate: "plan" }),
+        }
+      );
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        showError(actionError, extractErrorMessage(data, "Could not approve plan."));
+        return;
+      }
+      if (data && typeof data.version === "number") {
+        approvedPlanVersion = data.version;
+      }
+      updateActionButtonsState();
+    } catch (_err) {
+      showError(actionError, "Network error while approving plan.");
+    }
+  });
+
   executeBtn.addEventListener("click", async () => {
     if (!selectedRunId) {
       return;
@@ -519,7 +712,11 @@
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scenario: scenarioSelect.value }),
+          body: JSON.stringify({
+            worker: workerSelect.value,
+            scenario: scenarioSelect.value,
+            auto_approve: autoApproveCheckbox.checked,
+          }),
         }
       );
       const data = await resp.json().catch(() => null);
@@ -534,6 +731,56 @@
       ]);
     } catch (_err) {
       showError(actionError, "Network error while starting execution.");
+    }
+  });
+
+  releaseBtn.addEventListener("click", async () => {
+    if (!selectedRunId) {
+      return;
+    }
+    const confirmed = window.confirm(
+      "Merge the integration branch into main? This cannot be undone from the dashboard."
+    );
+    if (!confirmed) {
+      return;
+    }
+    showError(actionError, "");
+    try {
+      const approveResp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/approve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ gate: "release" }),
+        }
+      );
+      const approveData = await approveResp.json().catch(() => null);
+      if (!approveResp.ok) {
+        showError(
+          actionError,
+          extractErrorMessage(approveData, "Could not approve release.")
+        );
+        return;
+      }
+
+      const relResp = await fetch(
+        `/api/runs/${encodeURIComponent(selectedRunId)}/release`,
+        { method: "POST" }
+      );
+      const relData = await relResp.json().catch(() => null);
+      if (!relResp.ok) {
+        showError(
+          actionError,
+          extractErrorMessage(relData, "Could not release to main.")
+        );
+        return;
+      }
+      if (relData && relData.commit) {
+        releasedCommit = relData.commit;
+      }
+      updateActionButtonsState();
+    } catch (_err) {
+      showError(actionError, "Network error while releasing to main.");
     }
   });
 

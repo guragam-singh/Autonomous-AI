@@ -10,7 +10,7 @@ from conductor.planner import create_plan
 from conductor.runs import create_run
 from conductor.sandbox import ensure_sandbox, ensure_task_worktree
 from conductor.stop import clear_stop
-from conductor.workers import Job, MockWorker, write_worktree_file
+from conductor.workers import Job, MockWorker, mock_files, write_worktree_file
 
 requires_git = pytest.mark.skipif(
     shutil.which("git") is None,
@@ -134,3 +134,10 @@ def test_mock_worker_other_task_id_respects_zone() -> None:
 
     assert (wt4 / "docs" / "T4.md").read_text(encoding="utf-8").strip() == "Mock output for T4"
     assert not (wt5 / "docs" / "T5.md").exists()
+
+
+def test_mock_files_secret_leak_scenario() -> None:
+    files_1 = mock_files("T1", 1, "secret_leak")
+    assert "api/config.py" in files_1
+    files_2 = mock_files("T1", 2, "secret_leak")
+    assert "api/config.py" not in files_2
