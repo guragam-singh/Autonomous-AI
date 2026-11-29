@@ -1,48 +1,77 @@
-import { agentChip, clearChildren, el, statusBadge } from "./ui.js";
+import { agentChip, clearChildren, el } from "./ui.js";
+
+function formatCooldownRemaining(isoTs) {
+  if (!isoTs) return "";
+  const ms = Date.parse(isoTs) - Date.now();
+  if (Number.isNaN(ms) || ms <= 0) return "";
+  const mins = Math.ceil(ms / 60000);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem ? `${hrs}h ${rem}m` : `${hrs}h`;
+  }
+  return `${mins}m`;
+}
 
 export function renderAgentsLimits(container, agentsList, usageData) {
   clearChildren(container);
-  const agents = Array.isArray(agentsList) ? agentsList : [];
+  const installed = (Array.isArray(agentsList) ? agentsList : []).filter((a) => a.found);
   const usageAgents = usageData?.agents || {};
 
-  if (!agents.length) {
-    container.appendChild(el("div", { className: "muted" }, "No coding-agent metadata loaded yet."));
+  if (!installed.length) {
+    container.appendChild(
+      el("div", { className: "muted" }, "No coding-agent CLIs detected. Open Setup & Agents to configure.")
+    );
     return;
   }
 
   const stack = el("div", { className: "stack" });
-  for (const ag of agents) {
+  for (const ag of installed) {
     const u = usageAgents[ag.name] || {};
     const cooling = Boolean(u.cooling_down);
     const lastTest = ag.last_test;
-    let healthLabel = ag.found ? "installed" : "missing";
-    let healthClass = ag.found ? "info" : "warn";
 
+    let badgeText = "Untested";
+    let badgeCls = "badge";
     if (cooling) {
-      healthLabel = "rate_limited";
-      healthClass = "warn";
+      const rem = formatCooldownRemaining(u.retry_after_until);
+      badgeText = rem ? `Cooldown (${rem})` : "Rate limited";
+      badgeCls = "badge badge-warn";
     } else if (lastTest && typeof lastTest === "object") {
-      healthLabel = lastTest.ok ? "ready" : lastTest.reason || "test failed";
-      healthClass = lastTest.ok ? "ok" : "bad";
+      if (lastTest.ok) {
+        badgeText = "Ready";
+        badgeCls = "badge badge-ok";
+      } else if (lastTest.reason === "rate_limited") {
+        badgeText = "Rate limited";
+        badgeCls = "badge badge-warn";
+      } else {
+        badgeText = lastTest.reason ? String(lastTest.reason).replace(/_/g, " ") : "Needs attention";
+        badgeCls = "badge badge-bad";
+      }
     }
 
-    const row = el(
-      "div",
-      { className: "banner" },
+    const stats = [];
+    const okTasks = u.tasks_ok || 0;
+    const failTasks = u.tasks_fail || 0;
+    const brainCalls = u.brain_calls || 0;
+    if (okTasks || failTasks) {
+      stats.push(failTasks ? `${okTasks} tasks ok (${failTasks} failed)` : `${okTasks} tasks ok`);
+    }
+    if (brainCalls) {
+      stats.push(`${brainCalls} planner calls`);
+    }
+    if (cooling && u.rate_limits) {
+      stats.push(`${u.rate_limits} limit hit(s)`);
+    }
+
+    stack.appendChild(
       el(
         "div",
-        { className: "stack" },
-        el("div", { className: "row" }, agentChip(ag.name), statusBadge(healthClass === "ok" ? "merged" : healthClass === "bad" ? "failed" : "review"), el("span", { className: "muted" }, healthLabel)),
-        el(
-          "div",
-          { className: "muted" },
-          `14d: ${u.tasks_ok || 0} ok / ${u.tasks_fail || 0} fail • ${u.brain_calls || 0} brain • ${u.rate_limits || 0} rate-limits` +
-            (u.retry_after_until ? ` • cooldown until ${u.retry_after_until}` : "")
-        )
-      ),
-      el("span", { className: "muted mono" }, ag.version ? String(ag.version).slice(0, 18) : "-")
+        { className: "banner" },
+        el("div", { className: "row" }, agentChip(ag.name), el("span", { className: badgeCls }, badgeText)),
+        el("span", { className: "muted" }, stats.length ? stats.join(" • ") : "No recent activity")
+      )
     );
-    stack.appendChild(row);
   }
   container.appendChild(stack);
 }

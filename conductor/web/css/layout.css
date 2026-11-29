@@ -31,9 +31,10 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  font-family: var(--font-display);
   font-weight: 700;
-  font-size: 15px;
-  letter-spacing: 0.02em;
+  font-size: 17px;
+  letter-spacing: -0.02em;
 }
 
 .brand-dot {
@@ -41,7 +42,7 @@
   height: 10px;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
+  border: 1px solid var(--text);
 }
 
 .workspace-grid {

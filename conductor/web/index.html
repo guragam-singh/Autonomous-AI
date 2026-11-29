@@ -1,14 +1,17 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Conductor — Mission Control</title>
-  <link id="favicon-link" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%233b82f6'/%3E%3C/svg%3E">
+  <title>Flow-Work — Mission Control</title>
+  <link id="favicon-link" rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%23f6d34a' stroke='%23111111' stroke-width='1.5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/layout.css">
   <link rel="stylesheet" href="/static/css/components.css">
 </head>
+
 <body>
   <div class="app-shell">
     <header class="topbar">
@@ -16,16 +19,14 @@
         <button id="btn-sidebar-toggle" class="btn btn-sm sidebar-toggle" type="button">Runs</button>
         <div class="brand">
           <span class="brand-dot"></span>
-          <span>Conductor</span>
+          <span>Flow-Work</span>
         </div>
         <span id="top-run-title" class="badge">No run selected</span>
         <span id="top-run-status" class="badge">idle</span>
-        <span id="top-brain-badge" class="badge">brain: auto</span>
       </div>
       <div class="topbar-right">
         <button id="btn-new-run-top" class="btn btn-primary btn-sm" type="button">+ New Run</button>
         <button id="btn-wizard" class="btn btn-sm" type="button">Setup &amp; Agents</button>
-        <button id="btn-diagnostics" class="btn btn-sm" type="button">Diagnostics</button>
         <button id="btn-theme" class="btn btn-sm" type="button" title="Toggle Light/Dark Theme">Theme</button>
         <button id="btn-stop" class="btn btn-danger btn-sm" type="button">STOP</button>
         <button id="btn-resume" class="btn btn-ok btn-sm hidden" type="button">Resume</button>
@@ -41,7 +42,8 @@
     <div id="onboarding-banner" class="banner banner-info hidden">
       <div>
         <strong>First time here?</strong>
-        <span class="muted">Pick a project folder, test your AI CLIs or select Offline Mock mode in Setup, and build in 60 seconds.</span>
+        <span class="muted">Pick a project folder, configure your AI CLIs or API keys in Setup, and build in 60
+          seconds.</span>
       </div>
       <div class="row">
         <button id="btn-open-wizard-banner" class="btn btn-primary btn-sm" type="button">Open Setup Wizard</button>
@@ -70,7 +72,6 @@
             <button class="tab-btn active" data-tab="mission" type="button">Mission Control</button>
             <button class="tab-btn" data-tab="plan" type="button">Plan &amp; Interview</button>
             <button class="tab-btn" data-tab="report" type="button">Report &amp; Release</button>
-            <button class="tab-btn" data-tab="replay" type="button">Trace Replay</button>
           </div>
           <div class="row">
             <label class="muted row" title="Browser notification when run finishes">
@@ -83,7 +84,6 @@
         <section id="tab-mission" class="stack"></section>
         <section id="tab-plan" class="stack hidden"></section>
         <section id="tab-report" class="stack hidden"></section>
-        <section id="tab-replay" class="stack hidden"></section>
       </main>
     </div>
   </div>
@@ -94,4 +94,5 @@
 
   <script type="module" src="/static/js/main.js"></script>
 </body>
+
 </html>

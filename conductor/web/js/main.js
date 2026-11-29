@@ -5,7 +5,6 @@ import { renderActivityFeed } from "./feed.js";
 import { renderTaskFlow } from "./flow.js";
 import { renderAgentLanes } from "./lanes.js";
 import { renderPlannerView } from "./planner.js";
-import { renderReplayView } from "./replay.js";
 import { renderReportView } from "./report.js";
 import { initialRunState, reduceTraceEvent } from "./store.js";
 import {
@@ -38,7 +37,6 @@ const appState = {
 
 const elTopTitle = document.getElementById("top-run-title");
 const elTopStatus = document.getElementById("top-run-status");
-const elTopBrain = document.getElementById("top-brain-badge");
 const elStopBtn = document.getElementById("btn-stop");
 const elResumeBtn = document.getElementById("btn-resume");
 const elQuitBtn = document.getElementById("btn-quit-desktop");
@@ -95,7 +93,7 @@ function renderMissionControl() {
       el(
         "div",
         { className: "card stack" },
-        el("h2", { className: "card-title" }, "Welcome to Conductor Mission Control"),
+        el("h2", { className: "card-title" }, "Welcome to Flow-Work Mission Control"),
         el("p", { className: "muted" }, "Create a new run to plan tasks, execute agents in isolated git worktrees, enforce safety gates, and replay verified traces."),
         el(
           "div",
@@ -123,13 +121,7 @@ function renderMissionControl() {
     { className: "mc-kpis" },
     el("div", { className: "kpi-tile" }, el("div", { className: "kpi-label" }, "Tasks Merged"), el("div", { className: "kpi-value" }, `${merged} / ${tasks.length}`)),
     el("div", { className: "kpi-tile" }, el("div", { className: "kpi-label" }, "Active Workers"), el("div", { className: "kpi-value" }, String(activeCount))),
-    el("div", { className: "kpi-tile" }, el("div", { className: "kpi-label" }, "Gate Alerts"), el("div", { className: "kpi-value" }, String(gateFails))),
-    el(
-      "div",
-      { className: "kpi-tile" },
-      el("div", { className: "kpi-label" }, "Budget"),
-      el("div", { className: "kpi-value" }, rs.budget ? `${rs.budget.attempts_used}/${rs.budget.attempts_max}` : "0 / 12")
-    )
+    el("div", { className: "kpi-tile" }, el("div", { className: "kpi-label" }, "Gate Alerts"), el("div", { className: "kpi-value" }, String(gateFails)))
   );
 
   const flowCard = el("div", { className: "card stack" }, el("h3", { className: "card-title" }, "Task Execution Graph (click node to inspect)"));
@@ -142,7 +134,7 @@ function renderMissionControl() {
   renderAgentLanes(lanesBody, rs, openDrawerForTask);
   lanesCard.appendChild(lanesBody);
 
-  const agentsCard = el("div", { className: "card stack" }, el("h3", { className: "card-title" }, "Agents & 14-Day Limits"));
+  const agentsCard = el("div", { className: "card stack" }, el("h3", { className: "card-title" }, "Agents & Limits"));
   const agentsBody = el("div");
   renderAgentsLimits(agentsBody, appState.agents, appState.usage);
   agentsCard.appendChild(agentsBody);
@@ -169,8 +161,8 @@ function renderMissionControl() {
   host.appendChild(el("div", { className: "mc-grid-two" }, el("div", { className: "stack" }, flowCard, lanesCard), el("div", { className: "stack" }, feedCard, agentsCard)));
 }
 
-function renderActiveTab(forceReplayReload = false) {
-  const tabs = ["mission", "plan", "report", "replay"];
+function renderActiveTab() {
+  const tabs = ["mission", "plan", "report"];
   for (const t of tabs) {
     const sec = document.getElementById(`tab-${t}`);
     const btn = document.querySelector(`.tab-btn[data-tab="${t}"]`);
@@ -194,22 +186,11 @@ function renderActiveTab(forceReplayReload = false) {
     renderReportView(document.getElementById("tab-report"), appState.selectedRun, () =>
       selectRun(appState.selectedRunId, true)
     );
-  } else if (appState.activeTab === "replay") {
-    renderReplayView(
-      document.getElementById("tab-replay"),
-      appState.selectedRun,
-      appState.plan,
-      openDrawerForTask,
-      forceReplayReload
-    );
   }
 }
 
 function openDrawerForTask(taskId) {
-  const names = [
-    "mock",
-    ...(appState.agents || []).filter((a) => a.found).map((a) => a.name),
-  ];
+  const names = (appState.agents || []).filter((a) => a.found).map((a) => a.name);
   openTaskDrawer(appState.selectedRunId, taskId, names, () => selectRun(appState.selectedRunId, true));
 }
 
@@ -249,15 +230,14 @@ function updateTopBar() {
     elTopStatus.className = `badge badge-${st}`;
     setIfChanged(elTopStatus, st);
   }
-  setIfChanged(elTopBrain, `brain: ${appState.settings?.brain || "auto"}`);
   const stopActive = Boolean(appState.status?.stop_requested);
   elStopBtn?.classList.toggle("hidden", stopActive);
   elResumeBtn?.classList.toggle("hidden", !stopActive);
   elQuitBtn?.classList.toggle("hidden", !appState.status?.desktop);
 
   document.title = appState.selectedRun
-    ? `Conductor — ${appState.selectedRun.title} (${st})`
-    : "Conductor — Mission Control";
+    ? `Flow-Work — ${appState.selectedRun.title} (${st})`
+    : "Flow-Work — Mission Control";
 
   const onboardDismissed = localStorage.getItem("conductor_onboarding_dismissed") === "1";
   if (elOnboarding) {
@@ -303,7 +283,7 @@ function maybeSendBrowserNotification(run) {
   if (appState.lastRunStatusNotified === `${run.id}:${run.status}`) return;
   appState.lastRunStatusNotified = `${run.id}:${run.status}`;
   if (Notification.permission === "granted") {
-    new Notification(`Conductor: ${run.title}`, { body: `Run status: ${run.status}` });
+    new Notification(`Flow-Work: ${run.title}`, { body: `Run status: ${run.status}` });
   }
 }
 
@@ -439,7 +419,7 @@ async function refreshAll(selectId = null) {
 }
 
 function applySavedTheme() {
-  const saved = localStorage.getItem("conductor_theme") || "dark";
+  const saved = localStorage.getItem("conductor_theme") || "light";
   document.documentElement.dataset.theme = saved;
 }
 
@@ -459,12 +439,12 @@ function runSelfTest() {
         ],
       }
     );
-    st = reduceTraceEvent(st, { seq: 1, ts: "2026-11-29T10:00:00Z", type: "task_attempt_started", data: { task_id: "T1", worker: "mock", attempt: 1 } });
-    st = reduceTraceEvent(st, { seq: 2, ts: "2026-11-29T10:00:02Z", type: "worker_finished", data: { task_id: "T1", worker: "mock", status: "ok" } });
+    st = reduceTraceEvent(st, { seq: 1, ts: "2026-11-29T10:00:00Z", type: "task_attempt_started", data: { task_id: "T1", worker: "agent-1", attempt: 1 } });
+    st = reduceTraceEvent(st, { seq: 2, ts: "2026-11-29T10:00:02Z", type: "worker_finished", data: { task_id: "T1", worker: "agent-1", status: "ok" } });
     st = reduceTraceEvent(st, { seq: 3, ts: "2026-11-29T10:00:03Z", type: "task_state_changed", data: { task_id: "T1", to: "merged" } });
     const scratch = el("div");
-    renderTaskFlow(scratch, st, () => {});
-    renderAgentLanes(scratch, st, () => {});
+    renderTaskFlow(scratch, st, () => { });
+    renderAgentLanes(scratch, st, () => { });
     renderActivityFeed(scratch, st.events, {});
     if (st.tasksById.T1.status !== "merged") throw new Error("Store transition check failed");
     out.textContent = "SELFTEST PASS: Store reducer, SVG DAG, Gantt lanes, and feed verified cleanly.";
@@ -487,19 +467,9 @@ function wireEvents() {
   });
   document.getElementById("btn-global-error-close")?.addEventListener("click", () => elGlobalErr?.classList.add("hidden"));
   document.getElementById("btn-theme")?.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     localStorage.setItem("conductor_theme", next);
-  });
-  document.getElementById("btn-diagnostics")?.addEventListener("click", async () => {
-    try {
-      const bundle = await api.diagnostics();
-      const text = JSON.stringify(bundle, null, 2);
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-      showToast("Redacted diagnostics copied to clipboard", "ok");
-    } catch (err) {
-      showToast(err.message, "bad");
-    }
   });
   document.getElementById("btn-stop")?.addEventListener("click", async () => {
     try {
@@ -520,11 +490,11 @@ function wireEvents() {
     }
   });
   document.getElementById("btn-quit-desktop")?.addEventListener("click", async () => {
-    const ok = await confirmDialog("Quit Conductor Desktop?", "Stops the local server cleanly.", "Quit", true);
+    const ok = await confirmDialog("Quit Flow-Work Desktop?", "Stops the local server cleanly.", "Quit", true);
     if (!ok) return;
     try {
       await api.shutdown();
-      showToast("Shutting down Conductor…", "info");
+      showToast("Shutting down Flow-Work…", "info");
     } catch (err) {
       showToast(err.message, "bad");
     }
@@ -541,7 +511,7 @@ function wireEvents() {
 
   document.getElementById("chk-notify")?.addEventListener("change", (evt) => {
     if (evt.target.checked && "Notification" in window && Notification.permission === "default") {
-      Notification.requestPermission().catch(() => {});
+      Notification.requestPermission().catch(() => { });
     }
   });
 
@@ -576,7 +546,7 @@ refreshAll().then(() => {
 
 // Heartbeat + gentle non-intrusive background refresh (skips DOM edits if user focused on inputs/selects)
 setInterval(() => {
-  api.heartbeat().catch(() => {});
+  api.heartbeat().catch(() => { });
   const activeTag = document.activeElement?.tagName;
   if (activeTag === "INPUT" || activeTag === "SELECT" || activeTag === "TEXTAREA") {
     return;
@@ -584,5 +554,5 @@ setInterval(() => {
   api.status().then((st) => {
     appState.status = st;
     updateTopBar();
-  }).catch(() => {});
+  }).catch(() => { });
 }, 15000);

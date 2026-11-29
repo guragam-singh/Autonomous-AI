@@ -70,6 +70,32 @@ export function describeEventClient(record) {
   }
 }
 
+const NOISY_EVENT_TYPES = new Set([
+  "budget_status",
+  "task_state_changed",
+  "brain_call",
+  "llm_call",
+  "chat_message",
+  "sandbox_ready",
+  "workspace_set",
+  "report_written",
+]);
+
+function isHighlightEvent(record) {
+  const etype = String(record?.type || "");
+  if (NOISY_EVENT_TYPES.has(etype)) return false;
+  const d = record?.data && typeof record.data === "object" ? record.data : {};
+  if (etype === "injection_scan") {
+    const flags = d.flags || d.matched || [];
+    return flags.length > 0;
+  }
+  if (etype === "zone_check" || etype === "secret_scan") {
+    const ok = "ok" in d ? Boolean(d.ok) : Boolean(d.passed);
+    return !ok;
+  }
+  return true;
+}
+
 export function renderActivityFeed(
   container,
   records,
@@ -77,13 +103,19 @@ export function renderActivityFeed(
 ) {
   clearChildren(container);
   const allRecs = Array.isArray(records) ? records : [];
+  const highlights = allRecs.filter(isHighlightEvent);
+  const problemCount = allRecs.filter((r) => {
+    const [sev] = describeEventClient(r);
+    return sev === "warn" || sev === "bad";
+  }).length;
+
   const filtered = allRecs.filter((r) => {
     const [sev] = describeEventClient(r);
     if (filter === "problems") return sev === "warn" || sev === "bad";
     if (filter === "gates") {
       return ["injection_scan", "zone_check", "secret_scan", "tests_finished", "review_finished", "approval_granted", "policy_violation"].includes(r.type);
     }
-    return true;
+    return isHighlightEvent(r);
   });
 
   const controls = el(
@@ -97,7 +129,11 @@ export function renderActivityFeed(
           className: `btn btn-sm ${filter === f ? "btn-primary" : ""}`,
           onClick: () => onFilterChange && onFilterChange(f),
         },
-        f === "all" ? `All (${allRecs.length})` : f === "problems" ? "Problems" : "Safety Gates"
+        f === "all"
+          ? `Highlights (${highlights.length})`
+          : f === "problems"
+          ? `Problems (${problemCount})`
+          : "Safety Gates"
       )
     ),
     el(
@@ -107,13 +143,13 @@ export function renderActivityFeed(
         className: `btn btn-sm ${showRaw ? "btn-primary" : ""}`,
         onClick: () => onToggleRaw && onToggleRaw(!showRaw),
       },
-      showRaw ? "Friendly Feed" : "Advanced: Raw JSON"
+      showRaw ? "Friendly Feed" : "Raw JSON"
     )
   );
   container.appendChild(controls);
 
   if (showRaw) {
-    const text = filtered
+    const text = allRecs
       .slice(-80)
       .map((r) => JSON.stringify(r))
       .join("\n");
@@ -122,12 +158,13 @@ export function renderActivityFeed(
   }
 
   const list = el("div", { className: "feed-list" });
-  const visible = filtered.slice(-100).reverse();
+  const visible = filtered.slice(-25).reverse();
   if (!visible.length) {
     list.appendChild(el("div", { className: "muted" }, "No matching events yet."));
   } else {
     for (const rec of visible) {
-      const [sev, title, detail] = describeEventClient(rec);
+      const [sev, title, rawDetail] = describeEventClient(rec);
+      const detail = rawDetail && rawDetail.length > 120 ? `${rawDetail.slice(0, 117)}…` : rawDetail;
       const tid = rec?.data?.task_id;
       const body = el(
         "div",

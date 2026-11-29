@@ -27,7 +27,7 @@ export async function apiRequest(method, url, body) {
   try {
     resp = await fetch(url, opts);
   } catch {
-    throw new Error("Network error contacting Conductor server.");
+    throw new Error("Network error contacting Flow-Work server.");
   }
   if (resp.status === 204) {
     return null;
@@ -68,7 +68,6 @@ export const api = {
   shutdown: () => apiRequest("POST", "/api/shutdown"),
   stop: (reason = "Stop button") => apiRequest("POST", "/api/stop", { reason }),
   resume: () => apiRequest("POST", "/api/resume"),
-  diagnostics: () => apiRequest("GET", "/api/diagnostics"),
   systemCheck: () => apiRequest("GET", "/api/system-check"),
   settings: () => apiRequest("GET", "/api/settings"),
   updateSettings: (patch) => apiRequest("PATCH", "/api/settings", patch),
@@ -106,7 +105,6 @@ export const api = {
   research: (runId, question) =>
     apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/research`, { question }),
   getPlan: (runId) => apiRequest("GET", `/api/runs/${encodeURIComponent(runId)}/plan`),
-  createMockPlan: (runId) => apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/plan`),
   generatePlan: (runId, force = false) =>
     apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/plan/generate`, { force }),
   extendPlan: (runId, request) =>

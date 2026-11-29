@@ -53,3 +53,12 @@ def test_web_modules_safety_and_stability_markers() -> None:
     assert "updateOptions" in all_js
     assert "selftest" in all_js
     assert "X-Conductor" in all_js
+
+    # Production UI: no diagnostics button, no mock labels, Titan #f6d34a + #111111 palette active
+    assert "btn-diagnostics" not in index_html
+    assert "btn-diagnostics" not in all_js
+    assert "mock" not in index_html.lower()
+    assert "mock" not in all_js.lower()
+    tokens_css = (WEB_DIR / "css" / "tokens.css").read_text(encoding="utf-8")
+    assert "#f6d34a" in tokens_css.lower()
+    assert "#111111" in tokens_css.lower()

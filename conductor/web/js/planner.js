@@ -24,10 +24,7 @@ export function renderPlannerView(
   }
 
   const runId = run.id;
-  const agentNames = [
-    "mock",
-    ...(Array.isArray(agents) ? agents.filter((a) => a.found).map((a) => a.name) : []),
-  ];
+  const agentNames = Array.isArray(agents) ? agents.filter((a) => a.found).map((a) => a.name) : [];
 
   // Header + Duplicate Run + Workspace summary
   const wsCard = el(
@@ -127,27 +124,6 @@ export function renderPlannerView(
     "Plan with AI"
   );
 
-  const mockPlanBtn = el(
-    "button",
-    {
-      className: "btn btn-sm",
-      type: "button",
-      onClick: async () => {
-        mockPlanBtn.disabled = true;
-        try {
-          await api.createMockPlan(runId);
-          showToast("Demo 3-task plan created", "ok");
-          if (onRefresh) await onRefresh();
-        } catch (err) {
-          showToast(err.message, "bad");
-        } finally {
-          mockPlanBtn.disabled = false;
-        }
-      },
-    },
-    "Create Mock Plan"
-  );
-
   const researchInput = el("input", {
     className: "input",
     type: "text",
@@ -183,7 +159,7 @@ export function renderPlannerView(
     checklistGrid,
     chatStream,
     chatInput,
-    el("div", { className: "row" }, sendChatBtn, genAiBtn, mockPlanBtn),
+    el("div", { className: "row" }, sendChatBtn, genAiBtn),
     el("div", { className: "row" }, researchInput, researchBtn),
     researchOut
   );
@@ -204,10 +180,18 @@ export function renderPlannerView(
   );
 
   const workerSelect = el("select", { className: "select" });
-  updateOptions(workerSelect, agentNames, settings?.brain?.startsWith("cli:") ? settings.brain.slice(4) : "mock");
+  const preferredWorker =
+    settings?.brain?.startsWith("cli:") && agentNames.includes(settings.brain.slice(4))
+      ? settings.brain.slice(4)
+      : agentNames[0] || "";
+  updateOptions(
+    workerSelect,
+    agentNames.length ? agentNames : [{ value: "", label: "No CLI agents detected" }],
+    preferredWorker
+  );
 
   if (!plan) {
-    tasksCard.appendChild(el("div", { className: "muted" }, "Generate an AI plan or mock plan on the left to unlock task assignment & execution."));
+    tasksCard.appendChild(el("div", { className: "muted" }, "Describe your project and click Plan with AI on the left to generate tasks."));
   } else {
     const previewBtn = el(
       "button",
@@ -216,7 +200,7 @@ export function renderPlannerView(
         type: "button",
         onClick: async () => {
           try {
-            const res = await api.assignmentPreview(runId, { default_worker: workerSelect.value || "mock" });
+            const res = await api.assignmentPreview(runId, { default_worker: workerSelect.value || agentNames[0] || null });
             const entries = Object.entries(res.assignment || {});
             for (const [tid, ag] of entries) {
               await api.setTaskAgent(runId, tid, ag);
@@ -331,13 +315,6 @@ export function renderPlannerView(
       String(settings?.max_parallel || 1)
     );
 
-    const scenarioSelect = el("select", { className: "select" });
-    updateOptions(
-      scenarioSelect,
-      ["clean", "test_failure", "scope_violation", "secret_leak", "ask_question", "rate_limit"],
-      "clean"
-    );
-
     const reviewChk = el("input", { type: "checkbox" });
     const autoApproveChk = el("input", { type: "checkbox", checked: true });
 
@@ -366,6 +343,10 @@ export function renderPlannerView(
         type: "button",
         disabled: run.status === "running",
         onClick: async () => {
+          if (!workerSelect.value) {
+            showToast("No installed coding-agent CLI selected. Configure one in Setup & Agents.", "warn");
+            return;
+          }
           if (plan.flags?.length && autoApproveChk.checked) {
             const ok = await confirmDialog(
               "Safety Warning",
@@ -376,8 +357,8 @@ export function renderPlannerView(
           runBtn.disabled = true;
           try {
             await api.execute(runId, {
-              worker: workerSelect.value || "mock",
-              scenario: workerSelect.value === "mock" ? scenarioSelect.value : "clean",
+              worker: workerSelect.value,
+              scenario: "clean",
               auto_approve: Boolean(autoApproveChk.checked),
               review: Boolean(reviewChk.checked),
               max_parallel: Number(parallelSelect.value || 1),
@@ -395,20 +376,12 @@ export function renderPlannerView(
       run.status === "running" ? "Running…" : "Start Execution"
     );
 
-    const advDetails = el(
-      "details",
-      null,
-      el("summary", { className: "muted" }, "Advanced mock testing scenario & options"),
-      el("div", { className: "row" }, el("span", { className: "muted" }, "Scenario:"), scenarioSelect, el("label", { className: "row muted" }, reviewChk, "AI Diff Review"))
-    );
-
     tasksCard.appendChild(
       el(
         "div",
         { className: "card stack" },
         el("div", { className: "row" }, el("span", { className: "muted" }, "Primary Worker:"), workerSelect, el("span", { className: "muted" }, "Parallelism:"), parallelSelect),
-        el("div", { className: "row" }, el("label", { className: "row muted" }, autoApproveChk, "Auto-approve clean plan"), approveBtn, runBtn),
-        advDetails
+        el("div", { className: "row" }, el("label", { className: "row muted" }, autoApproveChk, "Auto-approve clean plan"), el("label", { className: "row muted" }, reviewChk, "AI Diff Review"), approveBtn, runBtn)
       )
     );
   }

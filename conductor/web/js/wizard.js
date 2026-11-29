@@ -70,7 +70,6 @@ export async function openSetupWizard(onChanged) {
     // 2. Brain, Parallelism, Efficient Mode, Default Workspace
     const brainOpts = [
       "auto",
-      "mock",
       "api",
       ...agentsRes.filter((a) => a.found).map((a) => `cli:${a.name}`),
     ];
