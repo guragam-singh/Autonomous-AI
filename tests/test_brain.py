@@ -148,3 +148,60 @@ def test_cli_brain_invocation_tiers_and_failover(
         )
         assert fb.backend == "api:gemini"
         assert fb.text == "api fallback answer"
+
+
+def test_cli_brain_retries_default_model_when_profiled_model_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path / "data"))
+    spec = fake_spec("fake", model_flag="--model")
+    monkeypatch.setattr(adapters, "AGENT_SPECS", {"fake": spec})
+    update_settings(
+        {
+            "brain": "cli:fake",
+            "model_profiles": {"fake": {"standard": {"model": "blocked-model", "effort": None}}},
+        }
+    )
+
+    from conductor.proc import CommandResult
+    from conductor.server import _handle_planner_exception
+
+    seen_argvs: list[list[str]] = []
+
+    async def _fake_run_command(argv, **kwargs):
+        seen_argvs.append(list(argv))
+        if "blocked-model" in argv:
+            return CommandResult(
+                returncode=1,
+                stdout="",
+                stderr="ActionRequiredError: Model unavailable on Free. Switch to an included model.",
+                timed_out=False,
+                stopped=False,
+            )
+        return CommandResult(
+            returncode=0,
+            stdout="fallback default answer",
+            stderr="",
+            timed_out=False,
+            stopped=False,
+        )
+
+    monkeypatch.setattr(brain, "run_command", _fake_run_command)
+    res = asyncio.run(
+        brain.ask([{"role": "user", "content": "hi"}], purpose="planner_chat", cwd=tmp_path)
+    )
+    assert res.text == "fallback default answer"
+    assert res.model == "fake"
+    assert len(seen_argvs) == 2
+    assert "blocked-model" in seen_argvs[0]
+    assert "blocked-model" not in seen_argvs[1]
+
+    http_exc = _handle_planner_exception(
+        brain.BrainFailure(
+            "All AI brain backends failed",
+            [{"backend": "cli:antigravity", "error": "Individual quota reached"}],
+        )
+    )
+    assert "cli:antigravity" in str(http_exc.detail)
+    assert "Individual quota reached" in str(http_exc.detail)
+

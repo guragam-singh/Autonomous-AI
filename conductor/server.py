@@ -991,9 +991,16 @@ def _handle_planner_exception(exc: Exception) -> HTTPException:
             detail=str(exc),
         )
     if isinstance(exc, BrainFailure):
+        detail_msg = str(exc)
+        if exc.attempts:
+            parts = [
+                f"{a.get('backend', '?')} ({a.get('error', '?')})"
+                for a in exc.attempts[:4]
+            ]
+            detail_msg = f"{detail_msg}: {'; '.join(parts)}"
         return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
+            detail=detail_msg,
         )
     if isinstance(exc, AllKeysFailed):
         if not exc.attempts:

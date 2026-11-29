@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from pathlib import Path
 import socket
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 
 import uvicorn
@@ -277,6 +279,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "ui":
         url = f"http://{HOST}:{args.port}"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((HOST, args.port))
+            except OSError:
+                try:
+                    with urllib.request.urlopen(f"{url}/api/health", timeout=0.8) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if resp.status == 200 and data.get("status") == "ok":
+                            print(f"Conductor dashboard is already running at {url}", flush=True)
+                            if args.open:
+                                webbrowser.open(url)
+                            return 0
+                except Exception:
+                    pass
+                print(
+                    f"ERROR: Port {args.port} on {HOST} is already in use. "
+                    f"Stop the other process or pass --port <PORT>.",
+                    file=sys.stderr,
+                )
+                return 1
+
         print(f"Conductor dashboard running at {url}", flush=True)
         if args.open:
             def _open_when_ready() -> None:

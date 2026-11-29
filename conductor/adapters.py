@@ -95,7 +95,7 @@ AGENT_SPECS: dict[str, AgentSpec] = {
     "antigravity": AgentSpec(
         "antigravity",
         "agy",
-        ("--mode", "accept-edits", "-p"),
+        ("--dangerously-skip-permissions", "-p"),
         (),
         ("--version",),
         display_name="Antigravity CLI",
@@ -103,7 +103,7 @@ AGENT_SPECS: dict[str, AgentSpec] = {
         effort_flag="--effort",
         effort_args=("--effort", "{effort}"),
         efforts=("low", "medium", "high", "xhigh", "max"),
-        arg_variants=(("--dangerously-skip-permissions", "-p"),),
+        arg_variants=(("--mode", "accept-edits", "-p"),),
         list_models_args=("models",),
     ),
     "claude": AgentSpec(
@@ -882,6 +882,60 @@ def _write_attempt_log(job: Job, raw_output: str) -> str:
     return log_path.name
 
 
+_RETRY_WITH_DEFAULT_MODEL_RE = re.compile(
+    r"(?:model|slug).{0,60}(?:not found|not supported|not available|unavailable|unknown|invalid|retired|deprecated|does not exist)"
+    r"|(?:not found|not supported|not available|unavailable|unknown|invalid|retired|deprecated|does not exist).{0,60}(?:model|slug)"
+    r"|switch to an included model",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_model_unavailable_output(output: str) -> bool:
+    """Return True if CLI stderr/stdout indicates the requested model cannot be used."""
+    return bool(output and _RETRY_WITH_DEFAULT_MODEL_RE.search(output))
+
+
+async def find_included_live_model(
+    agent_name: str,
+    error_output: str,
+    failed_model: str | None = None,
+) -> str | None:
+    """Inspect live CLI models and match an alternate/included model from error output."""
+    try:
+        catalog = await list_models(agent_name, refresh=False)
+    except Exception:
+        return None
+    models = [
+        m
+        for m in (catalog.get("models") or [])
+        if isinstance(m, dict) and m.get("id") and not m.get("hidden")
+    ]
+    if not models:
+        return None
+
+    low_err = (error_output or "").lower()
+    # Prefer live models whose id or label appears directly in the CLI's error hint (e.g. 'includes ... and Auto').
+    candidates: list[str] = []
+    for item in models:
+        mid = str(item["id"])
+        if failed_model and mid == failed_model:
+            continue
+        label = str(item.get("label") or "").lower()
+        clean_label = re.sub(r"\s*\(.*?\)\s*", "", label).strip()
+        if mid.lower() == "auto" and "auto" in low_err:
+            candidates.insert(0, mid)
+        elif clean_label and len(clean_label) >= 3 and clean_label in low_err:
+            candidates.append(mid)
+
+    if candidates:
+        return candidates[0]
+    for item in models:
+        mid = str(item["id"])
+        if mid.lower() == "auto" and mid != failed_model:
+            return mid
+    return None
+
+
 def _find_rate_limit_line(text: str) -> str | None:
     for line in text.splitlines():
         stripped = line.strip()
@@ -933,6 +987,40 @@ class CliWorker:
             env=safe_env(allow=self.spec.env_allow),
             should_stop=lambda: get_stop_state()["stop_requested"],
         )
+
+        if (
+            res.returncode != 0
+            and not res.stopped
+            and not res.timed_out
+            and is_model_unavailable_output(res.output)
+        ):
+            failed_model = model
+            alt_model = (
+                await find_included_live_model(
+                    self.spec.name, res.output, failed_model
+                )
+                if self.spec.model_flag
+                else None
+            )
+            fallback_args: list[str] | None = None
+            if alt_model:
+                model = alt_model
+                fallback_args = build_model_args(self.spec, alt_model, None)
+            elif extra_args:
+                model = None
+                fallback_args = []
+
+            if fallback_args is not None:
+                retry_argv = build_cli_argv(
+                    exe_path, self.spec, base_args, fallback_args, fixed_prompt
+                )
+                res = await run_command(
+                    retry_argv,
+                    cwd=job.worktree,
+                    timeout=job.timeout,
+                    env=safe_env(allow=self.spec.env_allow),
+                    should_stop=lambda: get_stop_state()["stop_requested"],
+                )
 
         rel_log = _write_attempt_log(job, res.output)
         output_tail = str(redact(res.output[-OUTPUT_TAIL_CHARS:]))

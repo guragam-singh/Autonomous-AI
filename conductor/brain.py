@@ -109,10 +109,11 @@ def resolve_backends(settings: dict[str, Any] | None = None) -> list[str]:
             return [mode]
         return []
 
-    # auto mode: tested-ok CLIs -> API key pool (if usable) -> untested found CLIs
+    # auto mode: non-cooling tested-ok CLIs -> API key pool -> cooling-down tested-ok CLIs -> untested CLIs
     specs = adapters.all_specs()
     tests = cfg.get("agent_tests") or {}
-    tested_ok: list[str] = []
+    tested_ready: list[str] = []
+    tested_cooling: list[str] = []
     untested: list[str] = []
 
     for name, spec in specs.items():
@@ -120,13 +121,17 @@ def resolve_backends(settings: dict[str, Any] | None = None) -> list[str]:
             continue
         t_info = tests.get(name)
         if isinstance(t_info, dict) and t_info.get("ok") is True:
-            tested_ok.append(f"cli:{name}")
+            if usage_store.is_cooling_down(name):
+                tested_cooling.append(f"cli:{name}")
+            else:
+                tested_ready.append(f"cli:{name}")
         elif not (isinstance(t_info, dict) and t_info.get("ok") is False):
             untested.append(f"cli:{name}")
 
-    ordered: list[str] = [*tested_ok]
+    ordered: list[str] = [*tested_ready]
     if _has_usable_api_key():
         ordered.append("api")
+    ordered.extend(tested_cooling)
     ordered.extend(untested)
     return ordered
 
@@ -239,6 +244,39 @@ async def _call_cli_brain(
             env=safe_env(allow=spec.env_allow),
             should_stop=lambda: get_stop_state()["stop_requested"],
         )
+        if (
+            res.returncode != 0
+            and not res.stopped
+            and not res.timed_out
+            and adapters.is_model_unavailable_output(res.output)
+        ):
+            failed_model = model
+            alt_model = (
+                await adapters.find_included_live_model(
+                    agent_name, res.output, failed_model
+                )
+                if spec.model_flag
+                else None
+            )
+            fallback_args: list[str] | None = None
+            if alt_model:
+                model = alt_model
+                fallback_args = adapters.build_model_args(spec, alt_model, None)
+            elif extra_args:
+                model = None
+                fallback_args = []
+
+            if fallback_args is not None:
+                retry_argv = adapters.build_cli_argv(
+                    exe_path, spec, base_args, fallback_args, fixed_prompt
+                )
+                res = await run_command(
+                    retry_argv,
+                    cwd=workdir,
+                    timeout=eff_timeout,
+                    env=safe_env(allow=spec.env_allow),
+                    should_stop=lambda: get_stop_state()["stop_requested"],
+                )
     finally:
         prompt_file.unlink(missing_ok=True)
 

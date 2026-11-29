@@ -1,9 +1,17 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-if not exist ".venv\Scripts\conductor.exe" (
-  echo The virtual environment is missing. Run: python -m venv .venv
-  echo Then: .venv\Scripts\pip install -e .
+if not exist ".venv\Scripts\python.exe" (
+  echo The virtual environment is missing. Run:
+  echo   python -m venv .venv
+  echo   .\.venv\Scripts\pip install -e ".[dev]"
   pause
   exit /b 1
 )
-call ".venv\Scripts\conductor.exe" ui --open
+".venv\Scripts\python.exe" -m conductor ui --open
+if errorlevel 1 (
+  echo.
+  echo Conductor failed to start cleanly.
+  pause
+  exit /b 1
+)
