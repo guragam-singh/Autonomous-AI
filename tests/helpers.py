@@ -24,15 +24,33 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def fake_spec(env_allow: tuple[str, ...] = ()):
+def fake_spec(
+    env_allow: tuple[str, ...] = (),
+    *,
+    name: str = "fake",
+    model_flag: str | None = None,
+    effort_flag: str | None = None,
+    effort_format: str | None = None,
+    effort_args: tuple[str, ...] = (),
+    efforts: tuple[str, ...] = (),
+    arg_variants: tuple[tuple[str, ...], ...] = (),
+    list_models_args: tuple[str, ...] | None = None,
+):
     """Return an AgentSpec pointing at tests/fake_agent.py."""
     from conductor.adapters import AgentSpec
 
     agent_script = Path(__file__).resolve().parent / "fake_agent.py"
     return AgentSpec(
-        name="fake",
+        name=name,
         executable=sys.executable,
         base_args=(str(agent_script),),
         env_allow=env_allow,
         version_args=("--version",),
+        model_flag=model_flag,
+        effort_flag=effort_flag,
+        effort_format=effort_format,
+        effort_args=effort_args,
+        efforts=efforts,
+        arg_variants=arg_variants,
+        list_models_args=list_models_args,
     )

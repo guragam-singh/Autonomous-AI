@@ -1,222 +1,97 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Conductor</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Conductor — Mission Control</title>
+  <link id="favicon-link" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%233b82f6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/layout.css">
+  <link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <h1 class="brand-title">Conductor</h1>
-      <p class="brand-subtitle">Autonomous build orchestrator</p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-sidebar-toggle" class="btn btn-sm sidebar-toggle" type="button">Runs</button>
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span>Conductor</span>
+        </div>
+        <span id="top-run-title" class="badge">No run selected</span>
+        <span id="top-run-status" class="badge">idle</span>
+        <span id="top-brain-badge" class="badge">brain: auto</span>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-new-run-top" class="btn btn-primary btn-sm" type="button">+ New Run</button>
+        <button id="btn-wizard" class="btn btn-sm" type="button">Setup &amp; Agents</button>
+        <button id="btn-diagnostics" class="btn btn-sm" type="button">Diagnostics</button>
+        <button id="btn-theme" class="btn btn-sm" type="button" title="Toggle Light/Dark Theme">Theme</button>
+        <button id="btn-stop" class="btn btn-danger btn-sm" type="button">STOP</button>
+        <button id="btn-resume" class="btn btn-ok btn-sm hidden" type="button">Resume</button>
+        <button id="btn-quit-desktop" class="btn btn-sm hidden" type="button">Quit App</button>
+      </div>
+    </header>
+
+    <div id="global-error-banner" class="banner banner-bad hidden">
+      <span id="global-error-text"></span>
+      <button id="btn-global-error-close" class="btn btn-sm" type="button">Dismiss</button>
     </div>
-    <div class="topbar-controls">
-      <div id="global-status-pill" class="status-pill status-ready" role="status" aria-live="polite">
-        READY
+
+    <div id="onboarding-banner" class="banner banner-info hidden">
+      <div>
+        <strong>First time here?</strong>
+        <span class="muted">Pick a project folder, test your AI CLIs or select Offline Mock mode in Setup, and build in 60 seconds.</span>
       </div>
-      <button id="resume-btn" type="button" class="btn btn-resume hidden">Resume</button>
-      <button id="stop-btn" type="button" class="btn btn-stop">STOP</button>
+      <div class="row">
+        <button id="btn-open-wizard-banner" class="btn btn-primary btn-sm" type="button">Open Setup Wizard</button>
+        <button id="btn-dismiss-onboarding" class="btn btn-sm" type="button">Dismiss</button>
+      </div>
     </div>
-  </header>
 
-  <main class="layout">
-    <aside class="sidebar">
-      <section class="card">
-        <h2 class="section-title">New run</h2>
-        <form id="new-run-form" class="run-form" novalidate>
-          <label class="field-label" for="run-title">Title</label>
-          <input
-            id="run-title"
-            name="title"
-            type="text"
-            maxlength="100"
-            placeholder="Short run title"
-            required
-          >
-          <label class="field-label" for="run-spec">Spec</label>
-          <textarea
-            id="run-spec"
-            name="spec"
-            rows="5"
-            maxlength="20000"
-            placeholder="Describe what to build..."
-            required
-          ></textarea>
-          <button id="create-run-btn" type="submit" class="btn btn-primary">Create</button>
-          <p id="form-error" class="form-error hidden" role="alert"></p>
-        </form>
-      </section>
+    <div id="selftest-banner" class="banner banner-info hidden">
+      <span id="selftest-result">Running UI self-test...</span>
+    </div>
 
-      <section class="card runs-card">
-        <h2 class="section-title">Runs</h2>
-        <div id="runs-empty" class="muted-text">No runs yet.</div>
-        <ul id="runs-list" class="runs-list"></ul>
-      </section>
+    <div class="workspace-grid">
+      <aside id="sidebar" class="sidebar">
+        <div class="row">
+          <button id="btn-new-run" class="btn btn-primary" type="button">+ New Run</button>
+          <button id="btn-refresh-runs" class="btn btn-sm" type="button">Refresh</button>
+        </div>
+        <input id="runs-search" class="input" type="search" placeholder="Filter runs...">
+        <div id="runs-list" class="stack"></div>
+      </aside>
+      <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
 
-      <section class="card">
-        <details class="keys-details">
-          <summary class="section-title keys-summary">API keys</summary>
-          <form id="add-key-form" class="run-form" novalidate>
-            <label class="field-label" for="key-provider">Provider</label>
-            <select id="key-provider" class="scenario-select">
-              <option value="gemini">gemini</option>
-              <option value="groq">groq</option>
-              <option value="openrouter">openrouter</option>
-              <option value="cerebras">cerebras</option>
-            </select>
-            <label class="field-label" for="key-label">Label</label>
-            <input id="key-label" type="text" maxlength="40" placeholder="Optional label">
-            <label class="field-label" for="key-model">Model</label>
-            <input id="key-model" type="text" maxlength="100" placeholder="gemini-2.5-flash">
-            <label class="field-label" for="key-value">Key</label>
-            <input id="key-value" type="password" maxlength="400" placeholder="Paste API key" required>
-            <button id="add-key-btn" type="submit" class="btn btn-primary">Add</button>
-            <p id="key-form-error" class="form-error hidden" role="alert"></p>
-          </form>
-          <div id="keys-empty" class="muted-text keys-empty">No API keys configured.</div>
-          <ul id="keys-list" class="keys-list"></ul>
-        </details>
-      </section>
-    </aside>
-
-    <section class="main-panel">
-      <div id="no-selection" class="card empty-panel">
-        <p class="muted-text">Select a run from the left or create a new one.</p>
-      </div>
-
-      <div id="run-detail" class="detail-stack hidden">
-        <section class="card">
-          <div class="detail-header">
-            <div class="detail-title-group">
-              <h2 id="detail-title" class="detail-title"></h2>
-              <div id="detail-id" class="detail-id"></div>
-            </div>
-            <span id="detail-status" class="badge"></span>
+      <main class="main-stage">
+        <nav class="tab-nav">
+          <div class="tab-group">
+            <button class="tab-btn active" data-tab="mission" type="button">Mission Control</button>
+            <button class="tab-btn" data-tab="plan" type="button">Plan &amp; Interview</button>
+            <button class="tab-btn" data-tab="report" type="button">Report &amp; Release</button>
+            <button class="tab-btn" data-tab="replay" type="button">Trace Replay</button>
           </div>
-
-          <details class="spec-details">
-            <summary class="spec-summary">Spec</summary>
-            <pre id="detail-spec" class="spec-body"></pre>
-          </details>
-
-          <div class="detail-actions">
-            <button id="create-plan-btn" type="button" class="btn btn-primary">Create mock plan</button>
-            <button id="approve-plan-btn" type="button" class="btn btn-secondary">Approve plan</button>
-            <span id="approval-status" class="approval-status muted-text"></span>
-            <label class="scenario-label" for="worker-select">Worker</label>
-            <select id="worker-select" class="scenario-select">
-              <option value="mock">Mock (no AI)</option>
-            </select>
-            <label class="scenario-label" for="scenario-select">Scenario</label>
-            <select id="scenario-select" class="scenario-select">
-              <option value="clean">Clean run</option>
-              <option value="test_failure">Test failure (T1)</option>
-              <option value="scope_violation">Scope violation (T2)</option>
-              <option value="secret_leak">Secret leak (T1)</option>
-              <option value="ask_question">Ask a question (T1)</option>
-              <option value="rate_limit">Rate limit (T1)</option>
-            </select>
-            <label class="checkbox-label" for="auto-approve-checkbox">
-              <input id="auto-approve-checkbox" type="checkbox">
-              <span>Auto-approve (unattended)</span>
+          <div class="row">
+            <label class="muted row" title="Browser notification when run finishes">
+              <input id="chk-notify" type="checkbox">
+              <span>Notify on finish</span>
             </label>
-            <label class="checkbox-label" for="ai-review-checkbox">
-              <input id="ai-review-checkbox" type="checkbox">
-              <span>AI review (uses API keys)</span>
-            </label>
-            <button id="execute-btn" type="button" class="btn btn-primary">Start execution</button>
-            <button id="release-btn" type="button" class="btn btn-secondary">Release to main</button>
-            <span id="release-status" class="release-status"></span>
-            <button id="verify-btn" type="button" class="btn btn-secondary">Verify audit trail</button>
-            <span id="verify-result" class="verify-result" aria-live="polite"></span>
           </div>
-          <div class="fallback-row">
-            <span class="scenario-label">Fallback workers:</span>
-            <div id="fallback-group" class="fallback-group"></div>
-          </div>
-          <p id="worker-note" class="worker-note">Worker: mock (no AI)</p>
-          <p id="action-error" class="form-error hidden" role="alert"></p>
-        </section>
+        </nav>
 
-        <section class="card">
-          <h3 class="section-title">Plan with AI</h3>
-          <div id="chat-log" class="chat-log"></div>
-          <div class="checklist-row" id="checklist-chips"></div>
-          <div class="chat-input-row">
-            <textarea
-              id="chat-input"
-              class="chat-textarea"
-              rows="3"
-              maxlength="4000"
-              placeholder="Describe your idea or answer the planner's questions (Ctrl+Enter to send)..."
-            ></textarea>
-            <div class="chat-buttons">
-              <button id="chat-send-btn" type="button" class="btn btn-primary">Send</button>
-              <button id="generate-plan-btn" type="button" class="btn btn-secondary">Generate plan</button>
-              <span id="planner-thinking" class="muted-text hidden">Thinking...</span>
-            </div>
-          </div>
-          <div class="extend-row">
-            <label class="field-label" for="extend-input">Add feature</label>
-            <textarea
-              id="extend-input"
-              class="chat-textarea"
-              rows="2"
-              maxlength="4000"
-              placeholder="Describe a change request or extra feature..."
-            ></textarea>
-            <button id="extend-plan-btn" type="button" class="btn btn-secondary">Add tasks for this feature</button>
-          </div>
-          <p id="planner-error" class="form-error hidden" role="alert"></p>
-        </section>
+        <section id="tab-mission" class="stack"></section>
+        <section id="tab-plan" class="stack hidden"></section>
+        <section id="tab-report" class="stack hidden"></section>
+        <section id="tab-replay" class="stack hidden"></section>
+      </main>
+    </div>
+  </div>
 
-        <section class="card">
-          <div class="plan-header">
-            <h3 class="section-title">Plan</h3>
-            <span id="plan-version" class="plan-version muted-text"></span>
-          </div>
-          <p id="plan-flags" class="form-error hidden"></p>
-          <p id="budget-line" class="budget-line muted-text">Budget: n/a</p>
-          <p id="plan-empty" class="muted-text">No plan yet</p>
-          <div id="plan-table-wrap" class="plan-table-wrap hidden">
-            <table class="plan-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Title</th>
-                  <th>Role</th>
-                  <th>Depends on</th>
-                  <th>Zone</th>
-                  <th>Status</th>
-                  <th>Attempts</th>
-                </tr>
-              </thead>
-              <tbody id="plan-tbody"></tbody>
-            </table>
-          </div>
-        </section>
+  <div id="drawer-root" class="drawer-backdrop hidden"></div>
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+  <div id="toast-stack" class="toast-stack"></div>
 
-        <section class="card">
-          <div class="report-header">
-            <h3 class="section-title">Report</h3>
-            <button id="show-report-btn" type="button" class="btn btn-secondary">Show report</button>
-          </div>
-          <pre id="report-body" class="report-body hidden"></pre>
-        </section>
-
-        <section class="card stream-card">
-          <div class="stream-header">
-            <h3 class="section-title">Live event stream</h3>
-            <span id="sse-indicator" class="sse-indicator sse-reconnecting">reconnecting</span>
-          </div>
-          <div id="event-stream" class="event-stream" aria-live="polite"></div>
-        </section>
-      </div>
-    </section>
-  </main>
-
-  <script src="/static/app.js" defer></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

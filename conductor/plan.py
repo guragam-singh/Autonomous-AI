@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from conductor.tasks import TaskState
 
 TASK_ID_PATTERN = re.compile(r"^T[0-9]{1,3}$")
+TierType = Literal["cheap", "standard", "strong"]
 
 
 class TaskInput(BaseModel):
@@ -17,11 +18,25 @@ class TaskInput(BaseModel):
     id: str = Field(pattern=r"^T[0-9]{1,3}$")
     title: str
     role: str
+    tier: TierType = "standard"
+    agent: str | None = None
     depends_on: list[Annotated[str, Field(pattern=r"^T[0-9]{1,3}$")]] = Field(
         default_factory=list
     )
     zone: list[str] = Field(min_length=1, max_length=10)
     definition_of_done: list[str] = Field(min_length=1, max_length=5)
+
+    @field_validator("agent")
+    @classmethod
+    def validate_agent(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not re.match(r"^[a-z][a-z0-9_-]{1,20}$", cleaned):
+            raise ValueError(f"invalid agent name: {value!r}")
+        return cleaned
 
     @field_validator("title")
     @classmethod

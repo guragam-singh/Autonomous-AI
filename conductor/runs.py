@@ -54,7 +54,11 @@ def _generate_run_id() -> str:
     raise RuntimeError("Failed to generate a unique run_id")
 
 
-def create_run(title: str, spec: str) -> dict[str, Any]:
+def create_run(
+    title: str,
+    spec: str,
+    parent_dir: str | None = None,
+) -> dict[str, Any]:
     """Create a new run folder, state.json, and initial trace record."""
     if not isinstance(title, str) or not isinstance(spec, str):
         raise ValueError("title and spec must be strings")
@@ -67,6 +71,24 @@ def create_run(title: str, spec: str) -> dict[str, Any]:
     if not spec_stripped or not (1 <= len(spec) <= 20000):
         raise ValueError("spec must be non-empty and at most 20000 characters")
 
+    from conductor.settings import load_settings
+    from conductor.workspace import plan_project_folder
+
+    effective_parent: str | None = None
+    if parent_dir is not None and str(parent_dir).strip():
+        effective_parent = str(parent_dir).strip()
+    else:
+        default_parent = load_settings().get("default_parent_dir")
+        if isinstance(default_parent, str) and default_parent.strip():
+            effective_parent = default_parent.strip()
+
+    workspace_path: str | None = None
+    folder_name: str | None = None
+    if effective_parent is not None:
+        planned_ws = plan_project_folder(effective_parent, title_clean)
+        workspace_path = str(planned_ws)
+        folder_name = planned_ws.name
+
     run_id = _generate_run_id()
     now = utc_now_iso()
     run: dict[str, Any] = {
@@ -74,6 +96,7 @@ def create_run(title: str, spec: str) -> dict[str, Any]:
         "title": title_clean,
         "spec": spec,
         "status": "created",
+        "workspace": workspace_path,
         "created_at": now,
         "updated_at": now,
     }
@@ -89,6 +112,13 @@ def create_run(title: str, spec: str) -> dict[str, Any]:
             "spec_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
         },
     )
+    if workspace_path is not None:
+        record_event(
+            run_id,
+            "workspace_set",
+            "user",
+            {"custom": True, "folder_name": folder_name},
+        )
     return run
 
 

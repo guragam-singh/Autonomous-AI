@@ -19,6 +19,12 @@ def ensure_inside(path: Path, root: Path) -> Path:
     return resolved_path
 
 
+def _is_inside(path: Path, root: Path) -> bool:
+    resolved_path = path.resolve()
+    resolved_root = root.resolve()
+    return resolved_path == resolved_root or resolved_path.is_relative_to(resolved_root)
+
+
 async def git(
     run_id: str,
     args: list[str],
@@ -26,12 +32,21 @@ async def git(
     timeout: float = GIT_TIMEOUT_SECONDS,
     allow_main_update: bool = False,
 ) -> CommandResult:
-    """Run git inside a run's sandbox directory, enforcing git policy."""
+    """Run git inside the run's workspace or planner scratch folder, enforcing policy."""
+    from conductor.workspace import get_workspace, repo_dir
+
     validate_run_id(run_id)
     run_root = get_runs_dir() / run_id
-    resolved_cwd = ensure_inside(cwd, run_root)
+    ws_root = get_workspace(run_id)
+    planner_root = run_root / "planner"
 
-    repo_root = (run_root / "repo").resolve()
+    resolved_cwd = cwd.resolve()
+    if not (_is_inside(resolved_cwd, ws_root) or _is_inside(resolved_cwd, planner_root)):
+        raise ValueError(
+            f"Path {resolved_cwd} must be inside {ws_root.resolve()} or {planner_root.resolve()}"
+        )
+
+    repo_root = repo_dir(run_id).resolve()
     role = "root" if resolved_cwd == repo_root else "worktree"
     sandbox_ready = (run_root / "sandbox.json").is_file()
 

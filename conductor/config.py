@@ -44,6 +44,14 @@ def get_worker_timeout() -> float:
     return float(raw)
 
 
+def get_brain_timeout() -> float:
+    """Return the brain CLI call timeout in seconds from CONDUCTOR_BRAIN_TIMEOUT."""
+    raw = os.environ.get("CONDUCTOR_BRAIN_TIMEOUT", "").strip()
+    if not raw:
+        return 180.0
+    return float(raw)
+
+
 def get_max_run_attempts() -> int:
     """Return max worker attempts per execution from CONDUCTOR_MAX_RUN_ATTEMPTS."""
     raw = os.environ.get("CONDUCTOR_MAX_RUN_ATTEMPTS", "").strip()

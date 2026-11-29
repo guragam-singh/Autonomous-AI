@@ -2,24 +2,53 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
+import os
 import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+import conductor.agent_test as agent_test
+import conductor.brain as brain
+import conductor.diagnostics as diagnostics
 import conductor.keys as keys
 import conductor.llm as llm
 import conductor.planner_ai as planner_ai
+import conductor.settings as settings_store
+import conductor.setup_auto as setup_auto
+import conductor.usage as usage_store
+import conductor.workspace as workspace
 from conductor import __version__
-from conductor.adapters import AGENT_SPECS, detect_agents, get_worker
+from conductor.adapters import (
+    detect_agents,
+    find_executable,
+    get_spec,
+    get_worker,
+    list_models,
+    scan_path,
+    suggest_tiers,
+)
+from conductor.assign import assign_agents, eligible_agents
+from conductor.brain import BrainFailure, BrainUnavailable
 from conductor.engine import execute_plan
 from conductor.events import record_event, subscribe, unsubscribe
+from conductor.gitops import ensure_inside, git
 from conductor.llm import AllKeysFailed
+from conductor.plan import TASK_ID_PATTERN
 from conductor.planner import PlanRejected, RunBusy, create_plan, get_plan, save_plan
 from conductor.planner_ai import PlannerBusy, PlannerError, PlannerNotReady
 from conductor.policy import PolicyViolation, grant_approval, is_approved
@@ -42,8 +71,15 @@ from conductor.stop import (
     request_stop,
     running_run_ids,
 )
+from conductor.system_check import run_checks
 from conductor.tasks import TaskState, transition
 from conductor.trace import read_records, verify_trace
+from conductor.unattended import (
+    ExportBlockedError,
+    TraceIntegrityError,
+    export_trace,
+)
+from conductor.workspace import WorkspaceError
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -51,6 +87,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 class CreateRunRequest(BaseModel):
     title: str
     spec: str
+    parent_dir: str | None = None
 
     @field_validator("title")
     @classmethod
@@ -89,12 +126,25 @@ class ExecuteRequest(BaseModel):
     auto_approve: bool = False
     review: bool = False
     fallback_workers: list[str] = Field(default_factory=list)
+    workers: dict[str, str] | None = None
+    max_parallel: int | None = Field(default=None, ge=1, le=4)
+    auto_assign: bool = False
 
     @field_validator("worker")
     @classmethod
     def validate_worker(cls, value: str) -> str:
-        if value != "mock" and value not in AGENT_SPECS:
+        if value != "mock" and get_spec(value) is None:
             raise ValueError(f"Unknown worker: {value!r}")
+        return value
+
+    @field_validator("workers")
+    @classmethod
+    def validate_workers_map(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        for _tid, agent_name in value.items():
+            if agent_name != "mock" and get_spec(agent_name) is None:
+                raise ValueError(f"Unknown worker in workers map: {agent_name!r}")
         return value
 
     @field_validator("fallback_workers")
@@ -102,12 +152,35 @@ class ExecuteRequest(BaseModel):
     def validate_fallbacks(cls, values: list[str]) -> list[str]:
         seen: set[str] = set()
         for name in values:
-            if name != "mock" and name not in AGENT_SPECS:
+            if name != "mock" and get_spec(name) is None:
                 raise ValueError(f"Unknown fallback worker: {name!r}")
             if name in seen:
                 raise ValueError(f"Duplicate fallback worker: {name!r}")
             seen.add(name)
         return values
+
+
+class AssignAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str | None = None
+
+    @field_validator("agent")
+    @classmethod
+    def validate_agent_field(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().lower()
+        if cleaned != "mock" and get_spec(cleaned) is None:
+            raise ValueError(f"Unknown agent: {value!r}")
+        return cleaned
+
+
+class AssignmentPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    workers: list[str] | None = None
+    default_worker: str | None = None
 
 
 class ApproveRequest(BaseModel):
@@ -141,6 +214,50 @@ class ExtendPlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request: str
+
+
+class AskBrainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+    run_id: str | None = None
+
+
+class ResearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+
+
+class ValidateWorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_dir: str
+
+
+class SetRunWorkspaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_dir: str | None = None
+    title: str | None = None
+
+
+class TestAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    use_profile: bool = False
+    brain: bool = True
+    background: bool = True
+    timeout: float = Field(default=180.0, gt=0.0, le=600.0)
+
+
+class ClientErrorRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    message: str = ""
+    source: str = ""
+    line: int | None = None
+    stack: str = ""
 
 
 @asynccontextmanager
@@ -197,7 +314,254 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Conductor", version=__version__, lifespan=lifespan)
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+
+_MAX_BODY_BYTES = 1_000_000
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_BODY_METHODS = {"POST", "PUT", "PATCH"}
+_ALLOWED_ORIGINS = {"127.0.0.1", "localhost", "::1"}
+_SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
+    (
+        b"content-security-policy",
+        b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+    ),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+]
+
+_desktop_mode: bool = False
+_last_heartbeat: float | None = None
+_shutdown_callback: Callable[[], None] | None = None
+
+
+def set_desktop_mode(
+    enabled: bool = True,
+    on_shutdown: Callable[[], None] | None = None,
+) -> None:
+    """Configure desktop launcher mode and optional shutdown hook."""
+    global _desktop_mode, _shutdown_callback
+    _desktop_mode = enabled
+    _shutdown_callback = on_shutdown
+
+
+def is_desktop_mode() -> bool:
+    """Return True when running in desktop launcher mode."""
+    return _desktop_mode or os.environ.get("CONDUCTOR_DESKTOP") == "1"
+
+
+def last_heartbeat() -> float | None:
+    """Return monotonic timestamp of the most recent /api/heartbeat, if any."""
+    return _last_heartbeat
+
+
+def reset_heartbeat() -> None:
+    """Reset recorded heartbeat timestamp (used by desktop launcher & tests)."""
+    global _last_heartbeat
+    _last_heartbeat = None
+
+
+def _extract_hostname(host_header: str) -> str | None:
+    host = host_header.strip().lower()
+    if not host:
+        return None
+    if host.startswith("["):
+        if "]" not in host:
+            return None
+        end = host.index("]")
+        bracketed = host[: end + 1]
+        rest = host[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return bracketed
+    if ":" in host:
+        name, port = host.split(":", 1)
+        if not port.isdigit():
+            return None
+        return name
+    return host
+
+
+def _is_loopback_origin(raw_url: str) -> bool:
+    value = raw_url.strip()
+    if not value or value.lower() == "null":
+        return False
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _ALLOWED_ORIGINS
+
+
+async def _send_json_error(
+    send: Any, status_code: int, detail: str
+) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        *_SECURITY_HEADERS,
+    ]
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": headers,
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+class SecurityMiddleware:
+    """Enforce loopback Host, Origin/CSRF checks, size/JSON limits, and security headers."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        headers: dict[str, str] = {}
+        for raw_k, raw_v in scope.get("headers", ()):
+            headers[raw_k.decode("latin-1").lower()] = raw_v.decode("latin-1")
+
+        hostname = _extract_hostname(headers.get("host", ""))
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]"}
+        if os.environ.get("CONDUCTOR_TESTING") == "1":
+            allowed_hosts.add("testserver")
+        if hostname not in allowed_hosts:
+            await _send_json_error(send, 403, "Forbidden Host header")
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+
+        if method in _MUTATING_METHODS:
+            origin = headers.get("origin")
+            referer = headers.get("referer")
+            if origin is not None:
+                if not _is_loopback_origin(origin):
+                    await _send_json_error(send, 403, "Forbidden Origin header")
+                    return
+            elif referer is not None:
+                if not _is_loopback_origin(referer):
+                    await _send_json_error(send, 403, "Forbidden Referer header")
+                    return
+
+            if path.startswith("/api") and headers.get("x-conductor") != "1":
+                await _send_json_error(send, 403, "Missing or invalid X-Conductor header")
+                return
+
+        app_receive = receive
+        if method in _BODY_METHODS:
+            raw_cl = headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    cl_val = int(raw_cl)
+                except ValueError:
+                    await _send_json_error(send, 400, "Invalid Content-Length header")
+                    return
+                if cl_val > _MAX_BODY_BYTES:
+                    await _send_json_error(send, 413, "Request body too large")
+                    return
+
+            chunks: list[bytes] = []
+            total = 0
+            more_body = True
+            disconnected = False
+            while more_body:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    disconnected = True
+                    break
+                chunk = message.get("body", b"")
+                total += len(chunk)
+                if total > _MAX_BODY_BYTES:
+                    await _send_json_error(send, 413, "Request body too large")
+                    return
+                chunks.append(chunk)
+                more_body = bool(message.get("more_body", False))
+
+            full_body = b"".join(chunks)
+            if len(full_body) > 0:
+                ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    await _send_json_error(send, 415, "Content-Type must be application/json")
+                    return
+
+            sent_cached = False
+
+            async def _buffered_receive() -> dict[str, Any]:
+                nonlocal sent_cached
+                if not sent_cached:
+                    sent_cached = True
+                    if disconnected and not full_body:
+                        return {"type": "http.disconnect"}
+                    return {
+                        "type": "http.request",
+                        "body": full_body,
+                        "more_body": False,
+                    }
+                return await receive()
+
+            app_receive = _buffered_receive
+
+        async def _send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                resp_headers = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in resp_headers}
+                for key, val in _SECURITY_HEADERS:
+                    if key not in existing:
+                        resp_headers.append((key, val))
+                message = {**message, "headers": resp_headers}
+            await send(message)
+
+        await self.asgi_app(scope, app_receive, _send_with_headers)
+
+
+app.add_middleware(SecurityMiddleware)
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    entry = diagnostics.record_error(
+        kind="server",
+        method=request.method,
+        path=request.url.path,
+        exc_type=type(exc).__name__,
+        message=str(exc),
+        traceback_text=traceback.format_exc(),
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": f"Internal error ({entry['id']})"},
+    )
+
+
+@app.get("/api/diagnostics")
+async def api_diagnostics() -> dict[str, Any]:
+    return await diagnostics.collect_diagnostics()
+
+
+@app.post("/api/client-error", status_code=status.HTTP_204_NO_CONTENT)
+def api_client_error(payload: ClientErrorRequest) -> Response:
+    diagnostics.record_error(
+        kind="client",
+        message=payload.message,
+        source=payload.source,
+        line=payload.line,
+        traceback_text=payload.stack,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _get_run_or_404(run_id: str) -> dict[str, Any]:
@@ -222,12 +586,191 @@ def health() -> dict[str, str]:
 
 @app.get("/api/status")
 def api_status() -> dict[str, Any]:
-    return get_stop_state()
+    return {**get_stop_state(), "desktop": is_desktop_mode()}
 
 
 @app.get("/api/agents")
 async def api_agents() -> list[dict[str, Any]]:
     return await detect_agents()
+
+
+@app.get("/api/agents/scan-path")
+def api_scan_path() -> list[dict[str, Any]]:
+    return scan_path()
+
+
+@app.get("/api/agents/{name}/models")
+async def api_agent_models(name: str, refresh: int = 0) -> dict[str, Any]:
+    try:
+        catalog = await list_models(name, refresh=bool(refresh))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return {
+        **catalog,
+        "name": name,
+        "suggestions": suggest_tiers(catalog.get("models") or []),
+    }
+
+
+@app.post("/api/agents/{name}/test")
+async def api_test_agent(
+    name: str,
+    response: Response,
+    payload: TestAgentRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    spec = get_spec(name)
+    if spec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown agent: {name}",
+        )
+    if find_executable(spec.executable) is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"{name} CLI not found on PATH",
+        )
+    req = payload or TestAgentRequest()
+    if req.background:
+        started = agent_test.run_agent_test_background(
+            name,
+            use_profile=req.use_profile,
+            brain=req.brain,
+            timeout=req.timeout,
+        )
+        if not started:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{name} test is already running",
+            )
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {"name": name, "started": True, "testing": True}
+    return await agent_test.run_agent_test(
+        name,
+        use_profile=req.use_profile,
+        brain=req.brain,
+        timeout=req.timeout,
+    )
+
+
+@app.get("/api/agents/{name}/test/status")
+def api_agent_test_status(name: str) -> dict[str, Any]:
+    if get_spec(name) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown agent: {name}",
+        )
+    tests = settings_store.load_settings().get("agent_tests") or {}
+    return {
+        "name": name,
+        "testing": name in agent_test.testing,
+        "last_test": tests.get(name),
+    }
+
+
+@app.post("/api/agents/custom", status_code=status.HTTP_201_CREATED)
+def api_add_custom_agent(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return settings_store.add_custom_agent(body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+@app.delete("/api/agents/custom/{name}", status_code=status.HTTP_204_NO_CONTENT)
+def api_remove_custom_agent(name: str) -> Response:
+    try:
+        settings_store.remove_custom_agent(name)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.get("/api/system-check")
+async def api_system_check() -> dict[str, Any]:
+    res = await run_checks()
+    res["brain"] = brain.describe(res.get("settings"))
+    return res
+
+
+@app.post("/api/setup/auto", status_code=status.HTTP_202_ACCEPTED)
+async def api_start_auto_setup() -> dict[str, Any]:
+    started = setup_auto.start_auto_setup()
+    if not started:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Already running",
+        )
+    await asyncio.sleep(0)
+    return setup_auto.get_auto_setup_state()
+
+
+@app.get("/api/setup/auto")
+def api_get_auto_setup() -> dict[str, Any]:
+    return setup_auto.get_auto_setup_state()
+
+
+@app.get("/api/settings")
+def api_get_settings() -> dict[str, Any]:
+    return settings_store.load_settings()
+
+
+@app.patch("/api/settings")
+@app.put("/api/settings")
+def api_update_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return settings_store.update_settings(body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get("/api/brain")
+def api_get_brain() -> dict[str, Any]:
+    return brain.describe()
+
+
+@app.post("/api/brain/ask")
+async def api_brain_ask(payload: AskBrainRequest) -> dict[str, Any]:
+    if payload.run_id:
+        _get_run_or_404(payload.run_id)
+    try:
+        return await planner_ai.ask_messages(payload.question, run_id=payload.run_id)
+    except Exception as exc:
+        raise _handle_planner_exception(exc) from exc
+
+
+@app.post("/api/workspace/pick-folder")
+async def api_pick_workspace_folder() -> dict[str, Any]:
+    try:
+        chosen = await workspace.pick_folder()
+    except WorkspaceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return {"folder": chosen}
+
+
+@app.post("/api/workspace/validate")
+def api_validate_workspace(payload: ValidateWorkspaceRequest) -> dict[str, Any]:
+    try:
+        resolved = workspace.validate_parent(payload.parent_dir)
+    except WorkspaceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return {"ok": True, "path": str(resolved)}
 
 
 @app.get("/api/keys")
@@ -293,12 +836,34 @@ def api_delete_key(key_id: str) -> Response:
 @app.post("/api/runs", status_code=status.HTTP_201_CREATED)
 def api_create_run(payload: CreateRunRequest) -> dict[str, Any]:
     try:
-        return create_run(payload.title, payload.spec)
-    except ValueError as exc:
+        return create_run(payload.title, payload.spec, parent_dir=payload.parent_dir)
+    except (ValueError, WorkspaceError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+
+
+@app.post("/api/runs/{run_id}/workspace")
+def api_set_run_workspace(
+    run_id: str,
+    payload: SetRunWorkspaceRequest,
+) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        return workspace.set_workspace(
+            run_id,
+            payload.parent_dir,
+            title=payload.title,
+        )
+    except WorkspaceError as exc:
+        msg = str(exc)
+        code = (
+            status.HTTP_409_CONFLICT
+            if "before the first execution" in msg
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(status_code=code, detail=msg) from exc
 
 
 @app.get("/api/runs")
@@ -420,6 +985,16 @@ def _handle_planner_exception(exc: Exception) -> HTTPException:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"message": "Plan rejected", "errors": exc.errors},
         )
+    if isinstance(exc, BrainUnavailable):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+    if isinstance(exc, BrainFailure):
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
     if isinstance(exc, AllKeysFailed):
         if not exc.attempts:
             return HTTPException(
@@ -501,6 +1076,18 @@ async def api_extend_plan(
     return plan.model_dump(mode="json")
 
 
+@app.post("/api/runs/{run_id}/research")
+async def api_research(
+    run_id: str,
+    payload: ResearchRequest,
+) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        return await planner_ai.research(run_id, payload.question)
+    except Exception as exc:
+        raise _handle_planner_exception(exc) from exc
+
+
 @app.post("/api/runs/{run_id}/execute", status_code=status.HTTP_202_ACCEPTED)
 async def api_execute_plan(
     run_id: str,
@@ -573,8 +1160,8 @@ async def api_execute_plan(
         )
 
     if worker_name != "mock":
-        spec = AGENT_SPECS[worker_name]
-        if shutil.which(spec.executable) is None:
+        spec = get_spec(worker_name)
+        if spec is None or find_executable(spec.executable) is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"{worker_name} CLI not found on PATH",
@@ -582,17 +1169,17 @@ async def api_execute_plan(
 
     for fb_name in fallback_names:
         if fb_name != "mock":
-            fb_spec = AGENT_SPECS[fb_name]
-            if shutil.which(fb_spec.executable) is None:
+            fb_spec = get_spec(fb_name)
+            if fb_spec is None or find_executable(fb_spec.executable) is None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"{fb_name} CLI not found on PATH",
                 )
 
-    if review and not any(keys.usable(e) for e in keys.load_entries()):
+    if review and not brain.available():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="AI review needs at least one usable API key",
+            detail="AI review needs an active AI brain (agent CLI, API key, or Mock brain)",
         )
 
     if not is_approved(run_id, "plan", plan.version):
@@ -613,19 +1200,124 @@ async def api_execute_plan(
             )
 
     fallback_workers = [get_worker(fb_name, "clean") for fb_name in fallback_names]
+    cfg = settings_store.load_settings()
+    eff_parallel = (
+        parsed.max_parallel
+        if parsed.max_parallel is not None
+        else int(cfg.get("max_parallel", 1))
+    )
+
+    extra_worker_names: set[str] = set()
+    if parsed.workers:
+        extra_worker_names.update(parsed.workers.values())
+    for t in plan.tasks:
+        if t.agent:
+            extra_worker_names.add(t.agent)
+
+    for w_name in sorted(extra_worker_names):
+        if w_name != "mock":
+            w_spec = get_spec(w_name)
+            if w_spec is None or find_executable(w_spec.executable) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{w_name} CLI not found on PATH",
+                )
+
+    primary_adapter = get_worker(worker_name, scenario)
+    workers_map: dict[str, Any] = {primary_adapter.name: primary_adapter}
+    for w_name in sorted(extra_worker_names):
+        if w_name not in workers_map:
+            workers_map[w_name] = get_worker(w_name, scenario if w_name == "mock" else "clean")
+
+    assignment_map = dict(parsed.workers or {})
+    if parsed.auto_assign:
+        candidate_list = list(workers_map.keys())
+        computed = assign_agents(plan, workers=candidate_list, default_worker=worker_name, settings=cfg)
+        for tid, ag in computed.items():
+            assignment_map.setdefault(tid, ag)
+
     task = asyncio.create_task(
         execute_plan(
             run_id,
-            get_worker(worker_name, scenario),
+            primary_adapter,
             scenario,
             review=review,
             fallbacks=fallback_workers,
+            workers=workers_map,
+            assignment=assignment_map or None,
+            max_parallel=eff_parallel,
         )
     )
     register_task(run_id, task)
     # Yield once so the task enters its try/except block before any immediate stop.
     await asyncio.sleep(0)
-    return {"started": True, "worker": worker_name, "scenario": scenario}
+    return {
+        "started": True,
+        "worker": worker_name,
+        "scenario": scenario,
+        "max_parallel": eff_parallel,
+    }
+
+
+@app.post("/api/runs/{run_id}/assignment-preview")
+def api_assignment_preview(
+    run_id: str,
+    payload: AssignmentPreviewRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        plan = get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Create a plan first",
+        ) from exc
+    cfg = settings_store.load_settings()
+    req = payload or AssignmentPreviewRequest()
+    return {
+        "assignment": assign_agents(
+            plan,
+            workers=req.workers,
+            default_worker=req.default_worker,
+            settings=cfg,
+        ),
+        "eligible": eligible_agents(cfg, candidates=req.workers),
+    }
+
+
+@app.put("/api/runs/{run_id}/tasks/{task_id}/agent")
+def api_set_task_agent(
+    run_id: str,
+    task_id: str,
+    payload: AssignAgentRequest,
+) -> dict[str, Any]:
+    run = _get_run_or_404(run_id)
+    if run.get("status") == "running" or run_id in running_run_ids():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot edit task agent while run is running",
+        )
+    try:
+        plan = get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Create a plan first",
+        ) from exc
+    target_task = next((t for t in plan.tasks if t.id == task_id), None)
+    if target_task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task not found: {task_id}",
+        )
+    target_task.agent = payload.agent
+    save_plan(run_id, plan)
+    return target_task.model_dump(mode="json")
+
+
+@app.get("/api/usage")
+def api_usage(days: int = 14) -> dict[str, Any]:
+    return usage_store.load_usage(days=days)
 
 
 @app.post("/api/runs/{run_id}/approve")
@@ -756,6 +1448,146 @@ def api_verify_trace(run_id: str) -> dict[str, Any]:
     return verify_trace(run_id)
 
 
+@app.get("/api/runs/{run_id}/tasks/{task_id}")
+async def api_get_task_detail(run_id: str, task_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    if not TASK_ID_PATTERN.match(task_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Invalid task ID: {task_id}",
+        )
+    try:
+        plan = get_plan(run_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Plan not created yet",
+        ) from exc
+    task = next((t for t in plan.tasks if t.id == task_id), None)
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task not found: {task_id}",
+        )
+
+    records = read_records(run_id)
+    task_events = [
+        r
+        for r in records
+        if isinstance(r.get("data"), dict) and r["data"].get("task_id") == task_id
+    ]
+
+    diff_files: list[str] = []
+    repo = repo_dir(run_id)
+    if (repo / ".git").exists():
+        branch_res = await git(run_id, ["diff", "--name-only", f"main..agent/{task_id}"], cwd=repo)
+        if branch_res.returncode == 0:
+            diff_files = [ln.strip() for ln in branch_res.stdout.splitlines() if ln.strip()]
+
+    log_tail = ""
+    logs_dir = repo.parent / "logs"
+    if logs_dir.is_dir():
+        matched_logs = sorted(logs_dir.glob(f"{task_id}*.log"), key=lambda p: p.stat().st_mtime)
+        if matched_logs:
+            try:
+                log_tail = matched_logs[-1].read_text(encoding="utf-8", errors="replace")[-4000:]
+            except OSError:
+                log_tail = ""
+
+    return {
+        "run_id": run_id,
+        "task": task.model_dump(mode="json"),
+        "events": task_events,
+        "diff_files": diff_files,
+        "log_tail": log_tail,
+    }
+
+
+@app.get("/api/runs/{run_id}/files")
+async def api_get_run_files(run_id: str) -> dict[str, Any]:
+    run = _get_run_or_404(run_id)
+    repo = repo_dir(run_id)
+    files: list[str] = []
+    commits: list[str] = []
+    branch = "integration"
+
+    if (repo / ".git").exists():
+        rev_integ = await git(run_id, ["rev-parse", "--verify", "integration"], cwd=repo)
+        if rev_integ.returncode != 0:
+            branch = "main"
+        tree_res = await git(run_id, ["ls-tree", "-r", "--name-only", branch], cwd=repo)
+        if tree_res.returncode == 0:
+            files = [
+                ln.strip()
+                for ln in tree_res.stdout.splitlines()
+                if ln.strip() and not ln.strip().startswith(".hub/") and ln.strip() != ".hub"
+            ]
+        log_res = await git(run_id, ["log", "--oneline", "-n", "20", branch], cwd=repo)
+        if log_res.returncode == 0:
+            commits = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+
+    return {
+        "run_id": run_id,
+        "project_dir": run.get("project_dir") or str(repo),
+        "branch": branch,
+        "files": files,
+        "commits": commits,
+    }
+
+
+@app.post("/api/runs/{run_id}/open-folder")
+def api_open_run_folder(run_id: str) -> dict[str, Any]:
+    run = _get_run_or_404(run_id)
+    raw_target = run.get("project_dir")
+    target = Path(raw_target) if raw_target else repo_dir(run_id)
+    if not target.is_dir():
+        target = repo_dir(run_id).parent
+    if not target.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project folder not found on disk",
+        )
+    resolved = target.resolve()
+    if os.environ.get("CONDUCTOR_TESTING") != "1":
+        if sys.platform == "win32":
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(resolved)])
+        else:
+            subprocess.Popen(["xdg-open", str(resolved)])
+    return {"opened": True, "path": str(resolved)}
+
+
+@app.get("/api/runs/{run_id}/trace")
+def api_get_trace(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    records = read_records(run_id)
+    verification = verify_trace(run_id)
+    return {
+        "run_id": run_id,
+        "valid": bool(verification.get("valid")),
+        "records": records,
+        "verification": verification,
+    }
+
+
+@app.post("/api/runs/{run_id}/export-trace")
+def api_export_trace(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        return export_trace(run_id)
+    except TraceIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ExportBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
 @app.post("/api/stop")
 async def api_stop(
     body: StopRequest | None = Body(default=None),
@@ -789,3 +1621,24 @@ async def api_stop(
 @app.post("/api/resume")
 def api_resume() -> dict[str, Any]:
     return clear_stop()
+
+
+@app.get("/api/heartbeat")
+def api_heartbeat() -> dict[str, Any]:
+    global _last_heartbeat
+    _last_heartbeat = time.monotonic()
+    return {"ok": True, "desktop": is_desktop_mode()}
+
+
+@app.post("/api/shutdown")
+def api_shutdown() -> dict[str, Any]:
+    if not is_desktop_mode():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Shutdown is only enabled in desktop mode",
+        )
+    if _shutdown_callback is not None:
+        threading.Timer(0.15, _shutdown_callback).start()
+    elif os.environ.get("CONDUCTOR_TESTING") != "1":
+        threading.Timer(0.15, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    return {"shutting_down": True}

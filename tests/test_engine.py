@@ -44,6 +44,7 @@ requires_git = pytest.mark.skipif(
 def _env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
+    monkeypatch.setattr("conductor.adapters.AGENT_SPECS", {})
     clear_stop()
     clear_agent_cache()
     reset_state()
@@ -643,3 +644,34 @@ def test_engine_generated_plan_with_generic_mock_files() -> None:
     integ = integration_worktree(run_id)
     assert (integ / "backend" / "mock_T1.txt").is_file()
     assert (integ / "frontend" / "mock_T2.txt").is_file()
+
+
+@requires_git
+def test_engine_exit_zero_rate_limit_triggers_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = fake_spec(name="fake")
+    monkeypatch.setattr("conductor.adapters.AGENT_SPECS", {"fake": spec})
+    monkeypatch.setenv("FAKE_MODE", "rate_limit_zero")
+
+    run = create_run("Exit 0 rate limit", "Build demo app")
+    run_id = run["id"]
+    plan = create_plan(run_id, None)
+    grant_approval(run_id, "plan", plan.version, "user")
+
+    asyncio.run(
+        execute_plan(
+            run_id,
+            CliWorker(spec),
+            "clean",
+            fallbacks=[MockWorker("clean")],
+        )
+    )
+    assert get_run(run_id)["status"] == "completed"
+    records = read_records(run_id)
+    assert any(r["type"] == "worker_rate_limited" for r in records)
+    assert any(r["type"] == "worker_failover" for r in records)
+    attempt_events = [r for r in records if r["type"] == "task_attempt_started"]
+    assert all("tier" in r["data"] for r in attempt_events)
+    finished_events = [r for r in records if r["type"] == "worker_finished"]
+    assert all("tier" in r["data"] and "model" in r["data"] for r in finished_events)

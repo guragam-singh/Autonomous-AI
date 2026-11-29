@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -38,7 +40,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     clear_stop()
     clear_agent_cache()
     reset_state()
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-Conductor": "1"}) as test_client:
         yield test_client
     clear_stop()
     clear_agent_cache()
@@ -56,7 +58,14 @@ def test_get_agents(client: TestClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert isinstance(data, list)
-    assert {item["name"] for item in data} == {"codex", "cursor", "antigravity"}
+    assert {item["name"] for item in data} == {
+        "codex",
+        "cursor",
+        "antigravity",
+        "claude",
+        "gemini",
+        "opencode",
+    }
 
 
 def test_keys_endpoints(
@@ -215,7 +224,8 @@ def test_planner_api_endpoints_and_guards(
     assert created.status_code == 201
     run_id = created.json()["id"]
 
-    # Chat with no key -> 409
+    # Chat with no brain configured -> 409
+    monkeypatch.setattr("conductor.adapters.AGENT_SPECS", {})
     chat_no_key = client.post(
         f"/api/runs/{run_id}/chat",
         json={"message": "Hello"},
@@ -303,7 +313,9 @@ def test_planner_api_endpoints_and_guards(
     clear_stop()
 
 
-def test_execute_guards_approvals_and_report_404(client: TestClient) -> None:
+def test_execute_guards_approvals_and_report_404(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     created = client.post(
         "/api/runs",
         json={"title": "Guards test", "spec": "Build task tracker"},
@@ -357,11 +369,17 @@ def test_execute_guards_approvals_and_report_404(client: TestClient) -> None:
     assert cli_with_scenario.status_code == 422
     assert cli_with_scenario.json()["detail"] == "scenario only applies to the mock worker"
 
+    orig_specs = dict(client.app.state) if False else None
+    from conductor import adapters as _adapters
+
+    saved_specs = dict(_adapters.AGENT_SPECS)
+    monkeypatch.setattr(_adapters, "AGENT_SPECS", {})
     review_no_key = client.post(
         f"/api/runs/{run_id}/execute",
         json={"review": True},
     )
     assert review_no_key.status_code == 409
+    monkeypatch.setattr(_adapters, "AGENT_SPECS", saved_specs)
 
     for valid_scenario in ("ask_question", "rate_limit"):
         resp = client.post(
@@ -488,3 +506,152 @@ def test_startup_recovery_resets_running_run_and_task(
     event_types = [r["type"] for r in read_records(run_id)]
     assert "run_interrupted" in event_types
     assert "task_state_changed" in event_types
+
+
+def test_batch6_settings_brain_workspace_and_registry_endpoints(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import conductor.adapters as adapters
+
+    sys_res = client.get("/api/system-check")
+    assert sys_res.status_code == 200
+    assert sys_res.json()["ok"] is True
+
+    settings_res = client.get("/api/settings")
+    assert settings_res.status_code == 200
+    assert settings_res.json()["setup_complete"] is False
+
+    projects_dir = tmp_path / "user_projects"
+    projects_dir.mkdir()
+
+    val_res = client.post(
+        "/api/workspace/validate",
+        json={"parent_dir": str(projects_dir)},
+    )
+    assert val_res.status_code == 200
+    assert val_res.json()["ok"] is True
+
+    bad_val = client.post(
+        "/api/workspace/validate",
+        json={"parent_dir": str(tmp_path / "missing")},
+    )
+    assert bad_val.status_code == 422
+
+    # Switch brain to mock and test ask + research
+    upd = client.patch(
+        "/api/settings",
+        json={
+            "setup_complete": True,
+            "brain": "mock",
+            "default_parent_dir": str(projects_dir),
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.json()["brain"] == "mock"
+    assert upd.json()["setup_complete"] is True
+
+    bad_upd = client.patch("/api/settings", json={"brain": "invalid-mode"})
+    assert bad_upd.status_code == 422
+
+    brain_info = client.get("/api/brain")
+    assert brain_info.status_code == 200
+    assert brain_info.json()["active"] == "mock"
+
+    ask_res = client.post("/api/brain/ask", json={"question": "How does Conductor work?"})
+    assert ask_res.status_code == 200
+    assert ask_res.json()["backend"] == "mock"
+
+    run_res = client.post(
+        "/api/runs",
+        json={"title": "API Workspace App", "spec": "Build demo"},
+    )
+    assert run_res.status_code == 201
+    run_id = run_res.json()["id"]
+    assert Path(run_res.json()["workspace"]) == projects_dir.resolve() / "api-workspace-app"
+
+    other_dir = tmp_path / "other_projects"
+    other_dir.mkdir()
+    ws_set = client.post(
+        f"/api/runs/{run_id}/workspace",
+        json={"parent_dir": str(other_dir)},
+    )
+    assert ws_set.status_code == 200
+    assert Path(ws_set.json()["folder"]) == other_dir.resolve() / "api-workspace-app"
+
+    res_research = client.post(
+        f"/api/runs/{run_id}/research",
+        json={"question": "What files exist?"},
+    )
+    assert res_research.status_code == 200
+    assert res_research.json()["backend"] == "mock"
+
+    # Custom agent lifecycle + models + scan-path + background/sync test
+    scan_res = client.get("/api/agents/scan-path")
+    assert scan_res.status_code == 200
+    assert isinstance(scan_res.json(), list)
+
+    from tests.helpers import fake_spec
+
+    fake_script = str(Path(__file__).resolve().parent / "fake_agent.py")
+    monkeypatch.setattr(
+        adapters,
+        "AGENT_SPECS",
+        {"codex": fake_spec(name="codex", list_models_args=(fake_script, "debug", "models"))},
+    )
+    monkeypatch.setenv("FAKE_MODE", "models_json")
+    models_res = client.get("/api/agents/codex/models")
+    assert models_res.status_code == 200
+    assert len(models_res.json()["models"]) == 3
+    assert "suggestions" in models_res.json()
+
+    add_custom = client.post(
+        "/api/agents/custom",
+        json={
+            "name": "fakecli",
+            "display_name": "Fake CLI",
+            "executable": sys.executable,
+            "base_args": [fake_script],
+            "version_args": ["--version"],
+        },
+    )
+    assert add_custom.status_code == 201
+
+    monkeypatch.setenv("FAKE_MODE", "hello")
+    test_res = client.post(
+        "/api/agents/fakecli/test",
+        json={"background": False, "brain": False},
+    )
+    assert test_res.status_code == 200
+    assert test_res.json()["ok"] is True
+
+    status_res = client.get("/api/agents/fakecli/test/status")
+    assert status_res.status_code == 200
+    assert status_res.json()["last_test"]["ok"] is True
+
+    # Run using custom worker
+    plan = create_plan(run_id, None)
+    assert plan.tasks[2].tier == "cheap"
+    grant_approval(run_id, "plan", plan.version, "user")
+    monkeypatch.setenv("FAKE_MODE", "write")
+    monkeypatch.setenv("FAKE_SCENARIO", "clean")
+    exec_res = client.post(f"/api/runs/{run_id}/execute", json={"worker": "fakecli"})
+    assert exec_res.status_code == 202
+
+    # Wait for background execution to finish (or create sandbox) cleanly
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        st = client.get(f"/api/runs/{run_id}").json()["status"]
+        if st in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.2)
+    assert client.get(f"/api/runs/{run_id}").json()["status"] == "completed"
+
+    ws_blocked = client.post(
+        f"/api/runs/{run_id}/workspace",
+        json={"parent_dir": str(projects_dir)},
+    )
+    assert ws_blocked.status_code == 409
+
+    del_custom = client.delete("/api/agents/custom/fakecli")
+    assert del_custom.status_code == 204
+    assert isinstance(adapters.all_specs(), dict)

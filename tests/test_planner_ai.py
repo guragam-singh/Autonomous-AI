@@ -45,6 +45,7 @@ def _env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
     for var in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "CEREBRAS_API_KEY"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("conductor.adapters.AGENT_SPECS", {})
     monkeypatch.chdir(tmp_path)
     clear_stop()
     clear_agent_cache()

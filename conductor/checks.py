@@ -4,11 +4,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from conductor.config import OUTPUT_TAIL_CHARS, TEST_TIMEOUT_SECONDS, get_runs_dir
+from conductor.config import OUTPUT_TAIL_CHARS, TEST_TIMEOUT_SECONDS
 from conductor.gitops import ensure_inside, git
 from conductor.proc import run_command, safe_env
 from conductor.redact import redact
 from conductor.trace import validate_run_id
+from conductor.workspace import get_workspace
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -94,7 +95,7 @@ class TestResult:
 async def run_tests(run_id: str, worktree: Path) -> TestResult:
     """Run pytest inside the sandbox worktree and return capped, redacted output."""
     validate_run_id(run_id)
-    ensure_inside(worktree, get_runs_dir() / run_id)
+    ensure_inside(worktree, get_workspace(run_id))
 
     res = await run_command(
         [

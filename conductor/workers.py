@@ -149,6 +149,7 @@ class Job:
     timeout: float
     spec: str = ""
     zone: list[str] = field(default_factory=list)
+    tier: str = "standard"
 
 
 @dataclass
@@ -157,6 +158,8 @@ class WorkerResult:
     message: str
     output_tail: str = ""
     log: str | None = None
+    tier: str | None = None
+    model: str | None = None
 
 
 class WorkerAdapter(Protocol):

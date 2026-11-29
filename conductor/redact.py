@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 REDACTED = "[REDACTED]"
@@ -14,6 +16,9 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("github_token", re.compile(r"ghp_[A-Za-z0-9]{30,}")),
     ("github_pat", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
     ("cursor_key", re.compile(r"crsr_[A-Za-z0-9]{20,}")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}")),
 ]
 
@@ -52,4 +57,35 @@ def redact(obj: Any) -> Any:
         return tuple(redact(item) for item in obj)
     if isinstance(obj, str):
         return _redact_string(obj)
+    return obj
+
+
+def _shorten_home_str(value: str) -> str:
+    homes: list[str] = []
+    for candidate in (str(Path.home()), os.path.expanduser("~")):
+        if candidate and candidate != "~" and candidate not in homes:
+            homes.append(candidate)
+            alt = candidate.replace("\\", "/")
+            if alt not in homes:
+                homes.append(alt)
+    result = value
+    for home in sorted(homes, key=len, reverse=True):
+        if os.name == "nt":
+            pattern = re.compile(re.escape(home), re.IGNORECASE)
+            result = pattern.sub("~", result)
+        else:
+            result = result.replace(home, "~")
+    return result
+
+
+def shorten_home(obj: Any) -> Any:
+    """Recursively replace the user's home directory path with '~'."""
+    if isinstance(obj, dict):
+        return {k: shorten_home(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [shorten_home(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(shorten_home(item) for item in obj)
+    if isinstance(obj, str):
+        return _shorten_home_str(obj)
     return obj

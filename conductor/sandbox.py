@@ -15,6 +15,14 @@ from conductor.plan import Plan
 from conductor.policy import PolicyViolation, is_approved
 from conductor.runs import get_run, write_json_atomic
 from conductor.trace import validate_run_id
+from conductor.workspace import (
+    check_usable,
+    get_workspace,
+    marker_ok,
+    repo_dir,
+    worktrees_dir,
+    write_marker,
+)
 
 
 class AlreadyReleased(Exception):
@@ -28,14 +36,6 @@ class ReleaseFailed(Exception):
 def run_dir(run_id: str) -> Path:
     validate_run_id(run_id)
     return get_runs_dir() / run_id
-
-
-def repo_dir(run_id: str) -> Path:
-    return run_dir(run_id) / "repo"
-
-
-def worktrees_dir(run_id: str) -> Path:
-    return run_dir(run_id) / "worktrees"
 
 
 def integration_worktree(run_id: str) -> Path:
@@ -78,15 +78,24 @@ def _handle_remove_readonly(func: Any, path: str, _exc_info: Any) -> None:
 
 
 def remove_sandbox(run_id: str) -> None:
-    """Remove repo/, worktrees/, and sandbox.json inside the run folder only."""
-    root = run_dir(run_id)
-    for target in (worktrees_dir(run_id), repo_dir(run_id)):
-        ensure_inside(target, root)
+    """Remove repo/ and worktrees/ in workspace (if marker matches) and sandbox.json."""
+    wt_root = worktrees_dir(run_id)
+    repo = repo_dir(run_id)
+    sb_path = sandbox_json_path(run_id)
+    if not wt_root.exists() and not repo.exists() and not sb_path.exists():
+        return
+    if not marker_ok(run_id):
+        raise PolicyViolation(
+            "workspace_marker",
+            "Refusing to remove sandbox: workspace marker missing or mismatched",
+        )
+    ws_root = get_workspace(run_id)
+    for target in (wt_root, repo):
+        ensure_inside(target, ws_root)
         if target.exists():
             shutil.rmtree(target, onerror=_handle_remove_readonly)
 
-    sb_path = sandbox_json_path(run_id)
-    ensure_inside(sb_path, root)
+    ensure_inside(sb_path, run_dir(run_id))
     sb_path.unlink(missing_ok=True)
 
 
@@ -103,6 +112,9 @@ async def ensure_sandbox(run_id: str, plan: Plan) -> None:
             pass
 
     remove_sandbox(run_id)
+    check_usable(run_id)
+    get_workspace(run_id).mkdir(parents=True, exist_ok=True)
+    write_marker(run_id)
     repo.mkdir(parents=True, exist_ok=True)
 
     await _git_checked(run_id, ["init"], cwd=repo)

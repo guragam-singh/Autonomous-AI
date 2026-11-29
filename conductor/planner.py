@@ -90,6 +90,7 @@ def mock_plan() -> PlanInput:
                     "id": "T1",
                     "title": "Backend API",
                     "role": "backend",
+                    "tier": "standard",
                     "depends_on": [],
                     "zone": ["api/"],
                     "definition_of_done": [
@@ -101,6 +102,7 @@ def mock_plan() -> PlanInput:
                     "id": "T2",
                     "title": "Frontend page",
                     "role": "frontend",
+                    "tier": "standard",
                     "depends_on": ["T1"],
                     "zone": ["web/"],
                     "definition_of_done": [
@@ -111,6 +113,7 @@ def mock_plan() -> PlanInput:
                     "id": "T3",
                     "title": "README and setup notes",
                     "role": "docs",
+                    "tier": "cheap",
                     "depends_on": ["T1", "T2"],
                     "zone": ["docs/"],
                     "definition_of_done": [
@@ -217,6 +220,7 @@ async def append_tasks(run_id: str, new_tasks: list[TaskInput]) -> Plan:
             id=t.id,
             title=t.title,
             role=t.role,
+            tier=t.tier,
             depends_on=t.depends_on,
             zone=t.zone,
             definition_of_done=t.definition_of_done,

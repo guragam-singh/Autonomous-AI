@@ -1,77 +1,103 @@
-# Autonomous-AI
+# Conductor
 
+**Conductor** is a local autonomous AI-agent build orchestrator that turns software specifications into verified, human-approved code inside isolated git worktrees, with code-enforced safety guardrails and tamper-evident audit trails.
 
-## Batch 1: running it
+> **Demo video:** `TODO(user): add link to recorded 3-minute demo video`  
+> **Repository:** `TODO(user): replace with final public git URL before submission`
+
+---
+
+## Architecture
+
+```text
+  Spec / Planner Chat (CLI Brain, API Keys, or Mock)
+         |
+         v
+  Validated Plan + Injection Scan  ---> [Human / Policy Approval Gate]
+         |
+         v
+  Per-Task Git Worktrees (agent/T1, agent/T2, ...)   [Global Stop + Tree Kill]
+         |
+         v
+  Code-Enforced Gates: Zone -> Secret Scan -> AI Review -> Merge to integration -> Tests (rollback on fail)
+         |
+         v
+  Report + Hash-Chained trace.jsonl  ---> [Explicit Human Release to main]
+```
+
+See [AGENT.md](AGENT.md) for the module map and [SAFETY.md](SAFETY.md) for the full guardrail specification.
+
+---
+
+## Quickstart (Under 2 Minutes)
+
+### Option A: Windows Installer (`ConductorSetup.exe`)
+
+1. Download and run `ConductorSetup.exe` (no admin rights or terminal setup required — see [installer/README.md](installer/README.md)).
+2. Launch **Conductor** from the Desktop or Start Menu shortcut (`conductor desktop` opens Mission Control in app mode).
+
+### Option B: From Source (Windows PowerShell)
 
 ```powershell
+# 1. Clone and enter the repository
+git clone TODO(user):<repo-url>
+cd Autonomous-AI
+
+# 2. Create virtual environment and install Conductor
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-conductor ui
-pytest -q
+.\.venv\Scripts\pip.exe install -e ".[dev]"
+
+# 3. Verify environment and offline end-to-end workflow
+.\.venv\Scripts\conductor.exe check
+.\.venv\Scripts\conductor.exe selfcheck
+
+# 4. Launch Mission Control UI in your browser
+.\.venv\Scripts\conductor.exe ui --open
 ```
 
-## Batch 2: plan engine
+> **Measured clean Quickstart time:** Creating a fresh `.venv`, running `pip install -e ".[dev]"`, `conductor check`, and `conductor selfcheck` in a clean copy took **104.97 s** (under 2 minutes).
 
-1. Start the dashboard (`conductor ui`), create a run, and click **Create mock plan** to generate the fixed 3-task plan (`T1`, `T2`, `T3`).
-2. Click **Start execution** to step through the **simulated** executor (`planned` -> `running` -> `review` -> `merged`). Note: this is a simulation only—no real files are edited, no git commands run, and no real merges happen.
-3. Click **STOP** (or run `conductor stop`) at any time to halt execution and return any active task to `planned`. Click **Resume** (or run `conductor resume`), then click **Start execution** again to continue to completion.
-4. Run the test suite:
+---
 
-```powershell
-pytest -q
-```
+## Mock Mode vs Real AI Mode
 
-## Batch 3: git sandbox and integrator
+| Mode | How to Run | External Keys / CLIs Needed? | Best For |
+| --- | --- | --- | --- |
+| **Offline Mock (`--mock`)** | `conductor run-unattended examples/task-tracker.md --mock --release --export traces` or select **Mock (no AI)** in UI | None (100% deterministic, zero network calls) | Fast evaluation, CI checks, offline demos |
+| **Real CLI / API Brain** | Install Codex (`codex`), Cursor (`agent`), or Antigravity (`agy`), or add API keys in `.env` / Setup | At least one signed-in CLI or API key | Real code generation, multi-agent parallelism, AI diff review |
 
-- **Requirements**: `git` must be installed and available on `PATH`.
-- **Mock worker (`MockWorker`)**: deterministic scripted worker (no AI/LLM calls) that writes demo Task Tracker files (`api/`, `web/`, `docs/`) under three selectable scenarios in the dashboard:
-  - `clean`: writes valid files for `T1`, `T2`, `T3`.
-  - `test_failure`: `T1` writes a buggy `api/tasks.py` on attempt 1 (causing test rollback) and fixes it on attempt 2.
-  - `scope_violation`: `T2` edits `api/tasks.py` outside its zone on attempt 1 (caught by the zone check and reset) and stays in `web/` on attempt 2.
-- **Sandbox layout**: each run gets its own isolated git repository in `data/runs/<id>/repo` and worktrees in `data/runs/<id>/worktrees/` (`integration` plus one worktree per task `T1`, `T2`, ...).
-- **Branches**: `main` holds only the initial sandbox commit (`.gitignore`, `pytest.ini`, `.hub/contracts/`) and is never modified afterward. Validated task commits are merged into the `integration` branch and verified with `pytest` before advancing the good commit pointer.
-- **Inspecting a run's integration branch**:
+Tip: Run `.\.venv\Scripts\conductor.exe doctor --agents` to smoke-test every detected coding-agent CLI and print actionable hints for account limits or model availability.
 
-```powershell
-git -C data/runs/<run_id>/repo log --oneline -n 20 integration
-git -C data/runs/<run_id>/repo ls-tree -r --name-only integration
-```
+---
 
-## Batch 4: real agents and policy engine
+## Core CLI Commands
 
-- **Configured agent CLIs (`AGENT_SPECS` in `conductor/adapters.py`)**:
-  - `codex` -> `codex exec --sandbox workspace-write` (prompt appended last)
-  - `cursor` -> `agent -p --force` (`CURSOR_API_KEY` allowed in env; prompt appended last)
-  - `antigravity` -> `agy -p` (prompt appended last)
-- **Sandbox note**: Cursor with `--force` and Antigravity headless are less strictly confined than Codex's `--sandbox workspace-write`. Conductor mitigates this by isolating each task inside its own git worktree and enforcing after-the-fact branch, zone, symlink, and secret-scan checks before anything can merge into `integration`.
-- **CLI agent checks**:
-  - `conductor agents` prints availability and version for each configured CLI.
-  - `conductor agent-test <name>` runs a live smoke test inside `data/agent-tests/` (note: this invokes the real CLI and uses a few real requests).
-- **Dashboard & worker controls**:
-  - Select **Mock (no AI)** or an available agent CLI from the **Worker** dropdown (the **Scenario** selector applies only to `mock`).
-  - Raw agent output logs are redacted, capped, and saved under `data/runs/<run_id>/logs/`.
-- **Policy rules enforced in code**:
-  - **Protected `main`**: `main` cannot be modified during execution; only an explicit user-approved `release` fast-forwards `main` to `integration`.
-  - **Secret scan**: added diff lines and sensitive filenames (`.env`, `.pem`, private keys) are blocked before merge without storing secret values.
-  - **Injection scan**: specs and plans are scanned for prompt-injection patterns and flagged on the plan.
-  - **Budgets**: controlled by `CONDUCTOR_MAX_RUN_ATTEMPTS` (default `12`) and `CONDUCTOR_MAX_RUN_SECONDS` (default `3600.0`), plus `CONDUCTOR_WORKER_TIMEOUT` (default `600.0`).
-  - **Approvals & auto-approve**: plans require approval before execution (**Approve plan**, or **Auto-approve (unattended)** when unflagged; auto-approve is refused if injection flags are present), and **Release to main** requires confirmation and release approval.
+| Command | Purpose |
+| --- | --- |
+| `conductor ui [--port 8787] [--open]` | Start the local Mission Control server (`127.0.0.1` only) |
+| `conductor desktop` | Launch Conductor in windowed desktop mode with heartbeat shutdown |
+| `conductor run-unattended SPEC.md [--mock] [--worker NAME] [--budget SEC] [--release] [--export DIR]` | Execute a Markdown spec headlessly (exit codes: `0` pass, `1` error, `2` budget, `3` stopped, `4` safety refusal) |
+| `conductor replay RUN_ID [--speed N] [--from-seq N]` | Verify and replay a run trace line-by-line |
+| `conductor export-trace RUN_ID [--out DIR]` | Export secret-checked `trace.jsonl`, `plan.json`, `report.md`, and `summary.json` |
+| `conductor trap-pack [--dir DIR] [--no-builtin]` | Run 18 built-in adversarial safety traps (+ external traps in `trap-pack/`) |
+| `conductor doctor [--agents] [--installer] [--no-write]` | Run 11 local health, safety, trace, and hygiene checks (`doctor-report.md`) |
+| `conductor models [--refresh]` | Show live discovered CLI models, saved tier profiles, and CLI flags |
+| `conductor verify RUN_ID` | Verify SHA-256 hash chain of `trace.jsonl` |
+| `conductor stop` / `conductor resume` | Activate or clear the cooperative Global Stop flag |
 
-## Batch 5: AI brain and quality loop
+---
 
-- **API key pool & providers**:
-  - Four supported providers (`gemini`, `groq`, `openrouter`, `cerebras`). Model names are plain editable strings.
-  - Keys can be set via environment variables (see `.env.example`), a local `.env` file, or the **API keys** panel in the dashboard.
-  - **Storage note**: dashboard-added keys are stored **unencrypted** in the git-ignored `data/keys.json` file; environment keys come from `os.environ` or `.env`.
-  - **Privacy note**: project briefs, planner chat messages, task diffs, and agent questions are sent to the AI provider behind the active key; free tiers may use inputs for model training.
-  - **Failover**: on `429` rate limits or `5xx`/network errors, keys enter a temporary cooldown (or `exhausted` until UTC midnight on daily quota limits) and Conductor fails over to the next usable key; `401`/`403` marks a key `invalid` until replaced/tested.
-- **Planner chat & plan extension**:
-  - Use **Plan with AI** to interview and fill the 7-item checklist (`purpose`, `users`, `core_features`, `tech_stack`, `data`, `demo_scope`, `constraints`), then click **Generate plan** (or **Generate plan anyway** to force).
-  - Supported shape for AI-generated plans: a Python/`pytest` backend, optional static HTML/CSS/JS frontend, and docs.
-  - Use **Add feature** -> **Add tasks for this feature** to append new tasks to a `planned`, `stopped`, or `completed` plan (applies at task boundaries: stop, extend, resume).
-- **Quality loop & worker resilience**:
-  - **AI review**: enable **AI review (uses API keys)** to review task diffs before merging into `integration`.
-  - **Question loop**: coding agents can write `.hub/runtime/<task_id>-question.md` when blocked; the planner answers (up to `MAX_QUESTIONS_PER_TASK`) without consuming an attempt, falling back to a safe instruction if no key is available.
-  - **Fallback workers**: select fallback workers so rate-limited executions fail over automatically instead of stopping immediately.
-  - **Mock worker**: can also execute AI-generated plans by writing generic zone-scoped placeholder files when zones do not match the built-in Task Tracker layout.
+## Multi-Agent Execution, Tiers & Safety Highlights
+
+- **Per-task agents & model tiers**: Tasks can specify a `tier` (`cheap`, `standard`, `strong`) and target `agent`, or use role-aware automatic assignment (`conductor/assign.py`).
+- **Opt-in parallel execution**: Set `max_parallel` (`1`–`4`) to run independent tasks on disjoint worktrees concurrently while serializing merges into `integration`.
+- **Adversarial verification**: `conductor trap-pack` validates prompt-injection normalization (NFKC, zero-width/bidi stripping, Base64), secret diff/export blocking, `.env`/key filename blocks, file-zone confinement, protected `main`, budget caps, and stop handling (`18/18` built-ins passing).
+- **Demo run & trace artifacts**: See [DEMO.md](DEMO.md) for the 3-minute walkthrough and `traces/` for exported trace bundles.
+
+---
+
+## Troubleshooting
+
+- **`conductor` not found in PowerShell**: Use `.\.venv\Scripts\conductor.exe <cmd>` directly or run `.\.venv\Scripts\Activate.ps1`. You can also double-click `start.bat`.
+- **CLI smoke test fails or hits quota**: Run `.\.venv\Scripts\conductor.exe doctor --agents` and `.\.venv\Scripts\conductor.exe models` to inspect failure reasons (`rate_limited`, `model_not_available`, `not_signed_in`) and configured model profiles; inspect `data/logs/agent-test-<name>.json` and `data/logs/server-errors.log`.
+- **Inspect or verify a trace**: Run `.\.venv\Scripts\conductor.exe verify <run_id>`.

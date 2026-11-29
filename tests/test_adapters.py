@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -12,14 +13,25 @@ import pytest
 import conductor.adapters as adapters
 import conductor.config as config
 from conductor.adapters import (
+    AGENT_SPECS,
     AgentSpec,
     CliWorker,
+    all_specs,
+    build_model_args,
     clear_agent_cache,
+    clear_model_cache,
     detect_agents,
+    get_spec,
+    get_worker,
+    list_models,
+    resolve_model,
+    scan_path,
+    validate_custom_agent,
 )
 from conductor.planner import create_plan
 from conductor.runs import create_run
 from conductor.sandbox import ensure_sandbox, ensure_task_worktree
+from conductor.settings import add_custom_agent, load_settings, remove_custom_agent, update_settings
 from conductor.stop import clear_stop, request_stop
 from conductor.workers import Job
 from tests.helpers import fake_spec, pid_alive
@@ -36,9 +48,11 @@ def _env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONDUCTOR_SIM_DELAY", "0.01")
     clear_stop()
     clear_agent_cache()
+    clear_model_cache()
     yield
     clear_stop()
     clear_agent_cache()
+    clear_model_cache()
 
 
 def _make_job(
@@ -253,3 +267,120 @@ def test_cli_worker_log_redacted_and_capped(
     text = raw_bytes.decode("utf-8", errors="replace")
     assert secret not in text
     assert "[REDACTED]" in text
+
+
+def test_known_six_agents_custom_registry_and_scan_path(tmp_path: Path) -> None:
+    assert {"codex", "cursor", "antigravity", "claude", "gemini", "opencode"} <= set(
+        AGENT_SPECS.keys()
+    )
+
+    with pytest.raises(ValueError):
+        validate_custom_agent({"name": "codex", "executable": "codex"})
+    with pytest.raises(ValueError):
+        validate_custom_agent({"name": "bad name", "executable": "foo"})
+    with pytest.raises(ValueError):
+        validate_custom_agent({"name": "mycli", "executable": "foo;rm -rf"})
+
+    added = add_custom_agent(
+        {
+            "name": "mycli",
+            "display_name": "My Custom CLI",
+            "executable": sys.executable,
+            "base_args": [str(Path(__file__).resolve().parent / "fake_agent.py")],
+            "version_args": ["--version"],
+            "model_flag": "--model",
+            "effort_flag": "--effort",
+        }
+    )
+    assert added["name"] == "mycli"
+    assert "mycli" in all_specs()
+    assert get_spec("mycli").custom is True
+    assert isinstance(get_worker("mycli"), CliWorker)
+
+    agents = asyncio.run(detect_agents())
+    my_entry = next(a for a in agents if a["name"] == "mycli")
+    assert my_entry["found"] is True
+    assert my_entry["custom"] is True
+    assert my_entry["display_name"] == "My Custom CLI"
+
+    remove_custom_agent("mycli")
+    assert "mycli" not in all_specs()
+
+    scanned = scan_path(limit=50)
+    assert isinstance(scanned, list)
+    assert len(scanned) <= 50
+
+
+def test_model_tier_resolution_and_cli_worker_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = fake_spec(
+        model_flag="--model",
+        effort_flag="--effort",
+        efforts=("minimal", "low", "medium", "high"),
+        list_models_args=(str(Path(__file__).resolve().parent / "fake_agent.py"), "--list-models"),
+    )
+    monkeypatch.setattr(adapters, "AGENT_SPECS", {"fake": spec})
+    assert resolve_model("fake", "cheap") == (None, None)
+
+    update_settings(
+        {
+            "model_profiles": {
+                "fake": {
+                    "cheap": {"model": "custom-mini", "effort": "minimal"},
+                    "strong": {"model": "custom-pro", "effort": "high"},
+                }
+            }
+        }
+    )
+    assert resolve_model("fake", "cheap") == ("custom-mini", "minimal")
+    assert resolve_model("fake", "strong") == ("custom-pro", "high")
+    assert build_model_args(spec, "custom-mini", "minimal") == [
+        "--model",
+        "custom-mini",
+        "--effort",
+        "minimal",
+    ]
+    # Effort not in spec.efforts is omitted
+    assert build_model_args(spec, "custom-mini", "ultra") == ["--model", "custom-mini"]
+
+    # Codex style effort_args
+    codex_spec = AgentSpec(
+        "codex",
+        "codex",
+        ("exec",),
+        (),
+        ("--version",),
+        model_flag="-m",
+        effort_args=("-c", "model_reasoning_effort={effort}"),
+        efforts=("low", "medium", "high", "xhigh", "max", "ultra"),
+    )
+    assert build_model_args(codex_spec, "luna-test", "high") == [
+        "-m",
+        "luna-test",
+        "-c",
+        "model_reasoning_effort=high",
+    ]
+
+    # CliWorker passes resolved model/effort before prompt arg
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    monkeypatch.setenv("FAKE_MODE", "argv")
+    job = _make_job("run_20261128-000000_0005", wt)
+    job.tier = "cheap"
+    res = asyncio.run(CliWorker(spec).run(job))
+    assert res.status == "ok"
+    assert res.tier == "cheap"
+    assert res.model == "custom-mini"
+    passed = json.loads((wt / "argv.json").read_text(encoding="utf-8"))
+    assert "--model" in passed and "custom-mini" in passed
+    assert "--effort" in passed and "minimal" in passed
+    assert passed[-1].startswith("Read the file .hub/runtime/T1-prompt.md")
+
+    # Disabling efficient_mode omits tier model flags
+    update_settings({"efficient_mode": False})
+    assert resolve_model("fake", "cheap") == (None, None)
+
+    catalog = asyncio.run(list_models("fake"))
+    ids = [m["id"] for m in catalog["models"]]
+    assert "fake-mini" in ids and "fake-pro" in ids

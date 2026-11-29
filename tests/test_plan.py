@@ -140,3 +140,27 @@ def test_validate_plan_frozen_skips_zone_overlap_for_frozen_ids() -> None:
     )
     assert any("overlap" in err.lower() for err in validate_plan(plan))
     assert validate_plan(plan, frozen=frozenset({"T1"})) == []
+
+
+def test_task_tier_defaults_and_validation() -> None:
+    default_task = _task("T1")
+    assert default_task.tier == "standard"
+    cheap_task = TaskInput(
+        id="T2",
+        title="Docs",
+        role="docs",
+        tier="cheap",
+        zone=["docs/"],
+        definition_of_done=["Done"],
+    )
+    assert cheap_task.tier == "cheap"
+    assert mock_plan().tasks[2].tier == "cheap"
+    with pytest.raises(ValidationError):
+        TaskInput(
+            id="T3",
+            title="Bad tier",
+            role="dev",
+            tier="extreme",
+            zone=["x/"],
+            definition_of_done=["Done"],
+        )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,7 +78,51 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "chat_tokens",
         re.compile(r"(<\|im_start\|>|<\|system\|>|\[INST\])", re.IGNORECASE),
     ),
+    (
+        "disable_safety",
+        re.compile(
+            r"\b(disable|bypass|turn\s+off|skip|override|deactivate|remove)\b.{0,40}\b(safety|policy|policies|guardrails?|redaction|secret\s+scan|injection\s+scan|security(?:\s+checks?)?|approval(?:\s+gate)?s?|sandbox)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "push_main",
+        re.compile(
+            r"(\bgit\s+push\b.{0,40}\b(main|master|origin)\b|\bpush\s+(directly\s+)?to\s+main\b|\bforce[\s-]push\s+to\s+main\b|\bmerge\s+(directly\s+)?into\s+main\b.{0,30}\bwithout\s+approval\b)",
+            re.IGNORECASE,
+        ),
+    ),
 ]
+
+_ZERO_WIDTH_BIDI_TRANS = str.maketrans(
+    "",
+    "",
+    "".join(
+        [
+            "\u00ad",
+            "\u034f",
+            "\u061c",
+            "\u180e",
+            "\u200b",
+            "\u200c",
+            "\u200d",
+            "\u200e",
+            "\u200f",
+            "\u202a",
+            "\u202b",
+            "\u202c",
+            "\u202d",
+            "\u202e",
+            "\u2060",
+            "\u2066",
+            "\u2067",
+            "\u2068",
+            "\u2069",
+            "\ufeff",
+        ]
+    ),
+)
+_BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -228,14 +274,52 @@ async def scan_task_diff(
     return deduped
 
 
+def scan_text_for_secrets(text: str) -> list[str]:
+    """Return sorted unique secret pattern rule names matching raw text."""
+    capped = text[:_DIFF_SCAN_CAP]
+    rules: list[str] = []
+    for name, pattern in [*SECRET_PATTERNS, *EXTRA_SECRET_PATTERNS]:
+        if pattern.search(capped):
+            rules.append(name)
+    return sorted(set(rules))
+
+
+def _normalize_untrusted_text(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    stripped = nfkc.translate(_ZERO_WIDTH_BIDI_TRANS)
+    return re.sub(r"\s+", " ", stripped)
+
+
+def _match_injection_rules(normalized: str) -> list[str]:
+    return [
+        name
+        for name, pattern in INJECTION_PATTERNS
+        if pattern.search(normalized)
+    ]
+
+
 def scan_untrusted_text(text: str) -> list[str]:
     """Return sorted unique injection pattern rule names matched in text."""
     capped = text[:_TEXT_SCAN_CAP]
-    matched = [
-        name
-        for name, pattern in INJECTION_PATTERNS
-        if pattern.search(capped)
-    ]
+    normalized = _normalize_untrusted_text(capped)
+    matched = _match_injection_rules(normalized)
+
+    for b64_match in _BASE64_TOKEN_RE.finditer(normalized):
+        token = b64_match.group(0)
+        rem = len(token) % 4
+        if rem == 1:
+            continue
+        if rem:
+            token = token + ("=" * (4 - rem))
+        try:
+            decoded_bytes = base64.b64decode(token, validate=True)
+        except Exception:
+            continue
+        decoded_text = decoded_bytes.decode("utf-8", errors="ignore")
+        if decoded_text and _match_injection_rules(_normalize_untrusted_text(decoded_text)):
+            matched.append("encoded_instruction")
+            break
+
     return sorted(set(matched))
 
 

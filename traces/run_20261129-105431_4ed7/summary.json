@@ -1,0 +1,16 @@
+{
+  "run_id": "run_20261129-105431_4ed7",
+  "title": "Task Tracker Web App",
+  "status": "completed",
+  "created_at": "2026-11-29T10:54:31.339Z",
+  "project_dir": null,
+  "agents_used": [
+    "mock"
+  ],
+  "tasks_total": 3,
+  "tasks_merged": 3,
+  "tasks_failed": 0,
+  "trace_records": 45,
+  "trace_valid": true,
+  "exported_at": "2026-11-29T10:54:44.895Z"
+}

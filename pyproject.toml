@@ -26,7 +26,7 @@ conductor = "conductor.cli:main"
 packages = ["conductor"]
 
 [tool.setuptools.package-data]
-conductor = ["web/*"]
+conductor = ["web/*", "web/css/*", "web/js/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

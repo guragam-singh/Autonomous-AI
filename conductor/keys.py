@@ -27,22 +27,22 @@ from conductor.trace import utc_now_iso
 PROVIDERS: dict[str, dict[str, str]] = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "",
         "env_var": "GEMINI_API_KEY",
     },
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
-        "default_model": "openai/gpt-oss-120b",
+        "default_model": "",
         "env_var": "GROQ_API_KEY",
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": "openai/gpt-oss-120b:free",
+        "default_model": "",
         "env_var": "OPENROUTER_API_KEY",
     },
     "cerebras": {
         "base_url": "https://api.cerebras.ai/v1",
-        "default_model": "gpt-oss-120b",
+        "default_model": "",
         "env_var": "CEREBRAS_API_KEY",
     },
 }
@@ -196,7 +196,7 @@ def load_entries() -> list[Entry]:
                 id=f"key_{digest}",
                 provider=provider,
                 label=f"{provider} (env)",
-                model=cfg["default_model"],
+                model=cfg["default_model"] or "default",
                 key=clean_val,
                 source="env",
                 created_at="",
@@ -230,7 +230,7 @@ def add_key(
 
     clean_model = (model or "").strip()
     if not clean_model:
-        clean_model = PROVIDERS[provider]["default_model"]
+        clean_model = PROVIDERS[provider]["default_model"] or "default"
     if not (1 <= len(clean_model) <= 100):
         raise ValueError("model must be 1 to 100 characters")
 

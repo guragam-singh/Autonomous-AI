@@ -45,7 +45,7 @@ def test_redact_nested_and_no_mutation() -> None:
         "nothing": None,
         "ratio": 0.5,
         "items": [
-            {"secret": "hidden", "msg": "token is sk-1234567890abcdefghij"},
+            {"secret": "hidden", "msg": "token is " + "sk-" + "1234567890abcdefghij"},
             ("AIza" + "Z" * 35, 99, False),
         ],
     }

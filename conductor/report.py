@@ -121,9 +121,37 @@ async def write_report(run_id: str) -> None:
         if isinstance((v := r.get("data", {}).get("completion_tokens")), int)
         and not isinstance(v, bool)
     )
+    brain_calls = [r for r in records if r.get("type") == "brain_call"]
+    brain_call_count = len(brain_calls)
+    brain_backends = sorted(
+        {
+            str(r.get("data", {}).get("backend"))
+            for r in brain_calls
+            if r.get("data", {}).get("backend")
+        }
+    )
 
     approval_events = [r for r in records if r.get("type") == "approval_granted"]
     budget_events = [r for r in records if r.get("type") == "budget_status"]
+
+    workers_used_list: list[str] = []
+    for cand in [
+        *(t.agent for t in plan.tasks if t.agent),
+        *(
+            str(r.get("data", {}).get("worker"))
+            for r in records
+            if r.get("type") in ("execution_started", "task_attempt_started", "worker_finished")
+            and r.get("data", {}).get("worker")
+        ),
+        *(
+            str(r.get("data", {}).get("to"))
+            for r in records
+            if r.get("type") == "worker_failover" and r.get("data", {}).get("to")
+        ),
+        worker_name,
+    ]:
+        if cand and cand not in workers_used_list:
+            workers_used_list.append(str(cand))
 
     verification = verify_trace(run_id)
     valid_text = "yes" if verification["valid"] else "no"
@@ -139,16 +167,18 @@ async def write_report(run_id: str) -> None:
         f"- Run: {run_id}",
         f"- Plan version: {plan.version}",
         worker_line,
+        f"- Workers: {', '.join(workers_used_list) if workers_used_list else worker_name}",
         f"- Result: {result_status}",
         f"- Started: {started_ts}   Finished: {finished_ts}",
+        f"- Project folder: {repo_dir(run_id)}",
         "",
         "## Tasks",
-        "| ID | Title | Role | Attempts | Status |",
-        "| --- | --- | --- | --- | --- |",
+        "| ID | Title | Role | Agent | Attempts | Status |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for task in plan.tasks:
         lines.append(
-            f"| {task.id} | {task.title} | {task.role} | {task.attempts} | {task.status.value} |"
+            f"| {task.id} | {task.title} | {task.role} | {task.agent or worker_name} | {task.attempts} | {task.status.value} |"
         )
 
     lines.extend(["", "## Integration branch"])
@@ -186,6 +216,8 @@ async def write_report(run_id: str) -> None:
             f"- reviews skipped: {reviews_skipped}",
             f"- questions answered: {questions_answered}",
             f"- worker failovers: {worker_failovers}",
+            f"- Brain calls: {brain_call_count}"
+            + (f" ({', '.join(brain_backends)})" if brain_backends else ""),
             f"- LLM calls: {llm_call_count} (prompt tokens {llm_prompt_tokens}, completion tokens {llm_completion_tokens})",
             "",
             "## Policy",

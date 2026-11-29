@@ -1,0 +1,108 @@
+/* Design Tokens — Dark Mission Control default + [data-theme="light"] override */
+
+:root {
+  --bg-canvas: #0b0f17;
+  --bg-surface: #121824;
+  --bg-elevated: #192233;
+  --bg-muted: #111622;
+  --bg-hover: #212c42;
+
+  --border: #27344d;
+  --border-strong: #394b6e;
+
+  --text: #e6edf7;
+  --text-muted: #93a4c3;
+  --text-dim: #6f82a3;
+
+  --accent: #3b82f6;
+  --accent-strong: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.16);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --bad: #ef4444;
+  --bad-soft: rgba(239, 68, 68, 0.18);
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.16);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.35);
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "Consolas", "Liberation Mono", monospace;
+
+  --agent-hue: 210;
+  --bar-left: 0%;
+  --bar-width: 10%;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f4f6fb;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f8;
+  --bg-muted: #f9fafc;
+  --bg-hover: #e4eaf5;
+
+  --border: #d5deec;
+  --border-strong: #b4c2d8;
+
+  --text: #141c2b;
+  --text-muted: #4b5d7a;
+  --text-dim: #70829e;
+
+  --accent: #2563eb;
+  --accent-strong: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+
+  --ok: #15803d;
+  --ok-soft: rgba(22, 163, 74, 0.14);
+  --warn: #b45309;
+  --warn-soft: rgba(217, 119, 6, 0.14);
+  --bad: #b91c1c;
+  --bad-soft: rgba(220, 38, 38, 0.14);
+  --info: #0369a1;
+  --info-soft: rgba(2, 132, 199, 0.13);
+
+  --shadow-md: 0 10px 24px rgba(15, 23, 42, 0.1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  height: 100%;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.hidden {
+  display: none !important;
+}
+
+.agent-hue-0 { --agent-hue: 212; }
+.agent-hue-1 { --agent-hue: 158; }
+.agent-hue-2 { --agent-hue: 268; }
+.agent-hue-3 { --agent-hue: 28; }
+.agent-hue-4 { --agent-hue: 334; }
+.agent-hue-5 { --agent-hue: 186; }
+.agent-hue-6 { --agent-hue: 84; }
+.agent-hue-7 { --agent-hue: 48; }
