@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import conductor.agent_test as agent_test
+import conductor.app_runner as app_runner
 import conductor.brain as brain
 import conductor.diagnostics as diagnostics
 import conductor.keys as keys
@@ -311,6 +312,7 @@ async def lifespan(_app: FastAPI):
     if tasks:
         cancel_all()
         await asyncio.gather(*tasks, return_exceptions=True)
+    app_runner.stop_all_project_apps()
 
 
 app = FastAPI(title="Conductor", version=__version__, lifespan=lifespan)
@@ -518,6 +520,8 @@ class SecurityMiddleware:
                 for key, val in _SECURITY_HEADERS:
                     if key not in existing:
                         resp_headers.append((key, val))
+                if path.startswith("/static/") and b"cache-control" not in existing:
+                    resp_headers.append((b"cache-control", b"no-cache"))
                 message = {**message, "headers": resp_headers}
             await send(message)
 
@@ -1399,6 +1403,29 @@ async def api_release(run_id: str) -> dict[str, Any]:
             detail=str(exc),
         ) from exc
     return {"released": True, "commit": short_sha}
+
+
+@app.get("/api/runs/{run_id}/app-status")
+def api_app_status(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    return app_runner.get_project_app_status(run_id)
+
+
+@app.post("/api/runs/{run_id}/launch")
+async def api_launch_app(run_id: str) -> dict[str, Any]:
+    _get_run_or_404(run_id)
+    try:
+        return await app_runner.launch_project_app(run_id, open_browser=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/stop-app")
+def api_stop_app(run_id: str) -> dict[str, bool]:
+    _get_run_or_404(run_id)
+    return {"stopped": app_runner.stop_project_app(run_id)}
 
 
 @app.get("/api/runs/{run_id}/report")

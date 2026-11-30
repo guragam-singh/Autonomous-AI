@@ -48,24 +48,66 @@ export async function openSetupWizard(onChanged) {
         el("span", { className: `badge ${c.ok ? "badge-ok" : "badge-bad"}`, title: c.detail }, `${c.ok ? "✓" : "✗"} ${c.label}`)
       )
     );
+    const autoStatusEl = el("div", { className: "muted" }, "");
+    let autoPollTimer = null;
+    const stopAutoPoll = () => {
+      if (autoPollTimer) {
+        clearInterval(autoPollTimer);
+        autoPollTimer = null;
+      }
+    };
+    const renderAutoSteps = (st) => {
+      const steps = Array.isArray(st?.steps) ? st.steps : [];
+      if (!steps.length) {
+        autoStatusEl.textContent = st?.running ? "Analyzing CLIs and models..." : "";
+        return;
+      }
+      const summary = steps
+        .filter((s) => s.status !== "pending")
+        .map((s) => `${s.agent || "brain"}:${s.step}=${s.status}${s.detail ? ` (${s.detail})` : ""}`)
+        .join(" • ");
+      autoStatusEl.textContent = summary || "Analyzing CLIs and models...";
+    };
     const autoBtn = el(
       "button",
       {
         className: "btn btn-primary btn-sm",
         type: "button",
         onClick: async () => {
+          autoBtn.disabled = true;
+          autoStatusEl.textContent = "Analyzing CLIs and discovering available models...";
           try {
             await api.startAutoSetup();
-            showToast("Auto-setup started in background", "info");
-            if (onChanged) await onChanged();
+            showToast("Analyzing CLIs & models...", "info");
+            stopAutoPoll();
+            autoPollTimer = setInterval(async () => {
+              if (!document.body.contains(body)) {
+                stopAutoPoll();
+                return;
+              }
+              try {
+                const st = await api.autoSetupStatus();
+                renderAutoSteps(st);
+                if (!st.running) {
+                  stopAutoPoll();
+                  showToast("Auto-setup complete — select your preferred CLI models below", "ok");
+                  if (onChanged) await onChanged();
+                  openSetupWizard(onChanged);
+                }
+              } catch {
+                stopAutoPoll();
+                autoBtn.disabled = false;
+              }
+            }, 1200);
           } catch (err) {
+            autoBtn.disabled = false;
             showToast(err.message, "bad");
           }
         },
       },
       "Run Auto-Setup"
     );
-    body.appendChild(el("div", { className: "card stack" }, el("strong", null, "System Readiness"), checkList, el("div", { className: "row" }, autoBtn)));
+    body.appendChild(el("div", { className: "card stack" }, el("strong", null, "System Readiness"), checkList, el("div", { className: "row" }, autoBtn), autoStatusEl));
 
     // 2. Brain, Parallelism, Efficient Mode, Default Workspace
     const brainOpts = [
@@ -139,11 +181,108 @@ export async function openSetupWizard(onChanged) {
       )
     );
 
-    // 3. Agents Registry + Live Model Refresh + Smoke Test
-    const agentsCard = el("div", { className: "card stack" }, el("strong", null, "Coding Agent CLIs & Smoke Tests"));
+    // 3. Agents Registry + Live Model Selection + Smoke Test
+    const modelProfiles = settingsRes.model_profiles || {};
+    const agentsCard = el("div", { className: "card stack" }, el("strong", null, "Coding Agent CLIs & Model Selection"));
     for (const ag of agentsRes) {
       const testOut = el("span", { className: "muted" }, ag.last_test ? `${ag.last_test.ok ? "OK" : ag.last_test.reason || "FAIL"} (${ag.last_test.seconds}s)` : "not tested");
       const modelsOut = el("span", { className: "muted" }, "");
+
+      const existingProf = modelProfiles[ag.name] || {};
+      let selectedModel =
+        existingProf.standard?.model ||
+        existingProf.strong?.model ||
+        existingProf.cheap?.model ||
+        "";
+
+      const modelSel = el("select", {
+        className: "select",
+        disabled: !ag.found,
+        onChange: async () => {
+          customModelInput.value = modelSel.value || "";
+          await saveAgentModel(modelSel.value);
+        },
+      });
+
+      const populateModelOptions = (modelsList) => {
+        clearChildren(modelSel);
+        modelSel.appendChild(el("option", { value: "" }, "Auto / CLI Default"));
+        const seen = new Set([""]);
+        const items = Array.isArray(modelsList) ? modelsList : [];
+        for (const m of items) {
+          const mId = typeof m === "string" ? m : m?.id || m?.name || "";
+          if (!mId || seen.has(mId)) continue;
+          seen.add(mId);
+          const mLabel = typeof m === "object" && m?.label && m.label !== mId ? `${m.label} (${mId})` : mId;
+          modelSel.appendChild(el("option", { value: mId }, mLabel));
+        }
+        if (selectedModel && !seen.has(selectedModel)) {
+          modelSel.appendChild(el("option", { value: selectedModel }, selectedModel));
+        }
+        modelSel.value = selectedModel || "";
+      };
+
+      const saveAgentModel = async (chosenRaw) => {
+        const chosen = chosenRaw ? String(chosenRaw).trim() : null;
+        selectedModel = chosen || "";
+        const prevEff = existingProf.standard?.effort ?? null;
+        try {
+          await api.updateSettings({
+            model_profiles: {
+              [ag.name]: {
+                cheap: { model: chosen, effort: existingProf.cheap?.effort ?? prevEff },
+                standard: { model: chosen, effort: prevEff },
+                strong: { model: chosen, effort: existingProf.strong?.effort ?? prevEff },
+              },
+            },
+          });
+          showToast(`${ag.name} model set to ${chosen || "CLI Default"}`, "ok");
+          if (onChanged) await onChanged();
+        } catch (err) {
+          showToast(err.message, "bad");
+        }
+      };
+
+      const customModelInput = el("input", {
+        className: "input",
+        type: "text",
+        value: selectedModel,
+        placeholder: "Or type custom model ID…",
+      });
+      const saveCustomBtn = el(
+        "button",
+        {
+          className: "btn btn-sm",
+          type: "button",
+          disabled: !ag.found,
+          onClick: async () => {
+            await saveAgentModel(customModelInput.value);
+            populateModelOptions(lastModelsList);
+          },
+        },
+        "Use Model"
+      );
+      let lastModelsList = [];
+
+      populateModelOptions([]);
+      if (ag.found) {
+        modelsOut.textContent = "Loading available models…";
+        api
+          .agentModels(ag.name, false)
+          .then((cat) => {
+            lastModelsList = cat?.models || [];
+            populateModelOptions(lastModelsList);
+            if (lastModelsList.length) {
+              modelsOut.textContent = `${lastModelsList.length} available model(s)`;
+            } else {
+              modelsOut.textContent = cat?.error || "No model list reported — you can type a custom model ID below";
+            }
+          })
+          .catch((err) => {
+            modelsOut.textContent = err?.message || "Failed to load models";
+          });
+      }
+
       const testBtn = el(
         "button",
         {
@@ -173,22 +312,40 @@ export async function openSetupWizard(onChanged) {
           type: "button",
           disabled: !ag.found,
           onClick: async () => {
-            modelsOut.textContent = "loading…";
+            modelsOut.textContent = "scanning models…";
             try {
               const cat = await api.agentModels(ag.name, true);
-              modelsOut.textContent = `${(cat.models || []).length} live models`;
+              lastModelsList = cat?.models || [];
+              populateModelOptions(lastModelsList);
+              modelsOut.textContent = lastModelsList.length
+                ? `${lastModelsList.length} live model(s) found`
+                : cat?.error || "No model list reported by CLI";
             } catch (err) {
               modelsOut.textContent = err.message;
             }
           },
         },
-        "Models"
+        "Refresh Models"
       );
+      const modelRow = ag.found
+        ? el(
+            "div",
+            { className: "stack" },
+            el("div", { className: "row" }, el("span", { className: "muted" }, "Model:"), modelSel),
+            el("div", { className: "row" }, customModelInput, saveCustomBtn)
+          )
+        : null;
       agentsCard.appendChild(
         el(
           "div",
           { className: "banner" },
-          el("div", { className: "stack" }, el("div", { className: "row" }, agentChip(ag.name), statusBadge(ag.found ? "completed" : "stopped"), testOut), modelsOut),
+          el(
+            "div",
+            { className: "stack" },
+            el("div", { className: "row" }, agentChip(ag.name), statusBadge(ag.found ? "completed" : "stopped"), testOut),
+            modelRow,
+            modelsOut
+          ),
           el("div", { className: "row" }, modelsBtn, testBtn)
         )
       );

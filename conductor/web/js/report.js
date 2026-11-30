@@ -9,11 +9,83 @@ export async function renderReportView(container, run, onRefresh) {
   }
 
   const runId = run.id;
+  const appLinkSlot = el("span", { className: "row" });
+  const launchBtn = el(
+    "button",
+    {
+      className: "btn btn-primary btn-sm",
+      type: "button",
+      disabled: run.status !== "completed" && run.status !== "released",
+      onClick: async () => {
+        launchBtn.disabled = true;
+        launchBtn.textContent = "Installing & Launching...";
+        try {
+          const res = await api.launchApp(runId);
+          showToast(`Launched at ${res.url}`, "ok");
+          await refreshAppStatus();
+        } catch (err) {
+          showToast(err.message, "bad");
+        } finally {
+          launchBtn.disabled = run.status !== "completed" && run.status !== "released";
+          launchBtn.textContent = "Launch Website";
+        }
+      },
+    },
+    "Launch Website"
+  );
+  const stopBtn = el(
+    "button",
+    {
+      className: "btn btn-sm",
+      type: "button",
+      style: { display: "none" },
+      onClick: async () => {
+        try {
+          await api.stopApp(runId);
+          showToast("Website stopped", "info");
+          await refreshAppStatus();
+        } catch (err) {
+          showToast(err.message, "bad");
+        }
+      },
+    },
+    "Stop Website"
+  );
+
+  async function refreshAppStatus() {
+    try {
+      const st = await api.appStatus(runId);
+      clearChildren(appLinkSlot);
+      if (st.running && st.url) {
+        stopBtn.style.display = "";
+        appLinkSlot.appendChild(
+          el(
+            "a",
+            {
+              className: "badge ok",
+              href: st.url,
+              target: "_blank",
+              rel: "noopener noreferrer",
+            },
+            `Live: ${st.url}`
+          )
+        );
+      } else {
+        stopBtn.style.display = "none";
+      }
+    } catch {
+      stopBtn.style.display = "none";
+    }
+  }
+
   const actionsCard = el(
     "div",
     { className: "card row" },
     el("strong", null, `${run.title || runId}`),
     statusBadge(run.status),
+    launchBtn,
+    stopBtn,
+    appLinkSlot,
     el(
       "button",
       {
@@ -103,6 +175,7 @@ export async function renderReportView(container, run, onRefresh) {
 
   container.appendChild(actionsCard);
   container.appendChild(el("div", { className: "mc-grid-two" }, mdCard, filesCard));
+  refreshAppStatus();
 
   try {
     const rep = await api.getReport(runId);

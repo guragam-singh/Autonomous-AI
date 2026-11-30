@@ -65,6 +65,10 @@ export function describeEventClient(record) {
       return ["bad", `Policy blocked (${d.rule || "safety"})`, d.detail || ""];
     case "release_done":
       return ["ok", "Released to main", `commit ${d.commit || ""}`];
+    case "app_launched":
+      return ["ok", "Built app launched", d.url || ""];
+    case "app_launch_failed":
+      return ["warn", "Auto-launch skipped", d.error || ""];
     default:
       return ["info", etype.replace(/_/g, " "), d.task_id ? `task ${d.task_id}` : ""];
   }

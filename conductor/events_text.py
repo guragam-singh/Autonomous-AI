@@ -46,6 +46,8 @@ EVENT_TYPES: set[str] = {
     "stop_requested",
     "report_written",
     "release_done",
+    "app_launched",
+    "app_launch_failed",
     "brain_call",
     "llm_call",
     "llm_failover",
@@ -248,6 +250,14 @@ def describe_event(record: dict[str, Any]) -> tuple[str, str, str]:
         severity = "ok"
         title = "Released to main"
         detail = f"commit {data.get('commit', '')}"
+    elif etype == "app_launched":
+        severity = "ok"
+        title = "Built app launched"
+        detail = str(data.get("url") or "")
+    elif etype == "app_launch_failed":
+        severity = "warn"
+        title = "Auto-launch skipped"
+        detail = str(data.get("error") or "")
     elif etype == "brain_call":
         severity = "info"
         title = f"Brain call ({data.get('purpose', 'ask')})"

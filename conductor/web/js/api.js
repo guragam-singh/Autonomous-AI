@@ -122,6 +122,9 @@ export const api = {
   execute: (runId, payload) =>
     apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/execute`, payload),
   release: (runId) => apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/release`),
+  appStatus: (runId) => apiRequest("GET", `/api/runs/${encodeURIComponent(runId)}/app-status`),
+  launchApp: (runId) => apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/launch`),
+  stopApp: (runId) => apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/stop-app`),
   getReport: (runId) => apiRequest("GET", `/api/runs/${encodeURIComponent(runId)}/report`),
   getFiles: (runId) => apiRequest("GET", `/api/runs/${encodeURIComponent(runId)}/files`),
   openFolder: (runId) => apiRequest("POST", `/api/runs/${encodeURIComponent(runId)}/open-folder`),

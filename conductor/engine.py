@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+import os
 import time
 from typing import Literal
 
 import conductor.adapters as adapters
+import conductor.app_runner as app_runner
 import conductor.brain as brain
 import conductor.config as config
 import conductor.llm as llm
@@ -791,6 +793,19 @@ async def execute_plan(
                 )
                 update_status(run_id, "completed")
                 await write_report(run_id)
+                if (
+                    os.environ.get("CONDUCTOR_TESTING") != "1"
+                    and default_worker.name != "mock"
+                ):
+                    try:
+                        await app_runner.launch_project_app(run_id, open_browser=True)
+                    except Exception as exc:
+                        record_event(
+                            run_id,
+                            "app_launch_failed",
+                            "system",
+                            {"error": str(exc)[:200]},
+                        )
                 return
 
             merged_ids = {t.id for t in plan.tasks if t.status == TaskState.MERGED}
